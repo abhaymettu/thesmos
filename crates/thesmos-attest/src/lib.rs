@@ -8,7 +8,10 @@ pub mod witness;
 
 pub use atif::{DivergenceChannel, ReplayVerification, validate_atif_trajectory, verify_atif_replay};
 pub use error::AttestError;
-pub use ledger::{AttestationLedger, LedgerVerificationReport, verify_event_chain, verify_ledger_file};
+pub use ledger::{
+    AttestationLedger, LedgerVerificationReport, verify_event_chain, verify_ledger_file,
+    verify_ledger_in_root,
+};
 pub use merkle::{compute_merkle_root, compute_merkle_root_hex, merkle_leaf_hash, merkle_node_hash};
 pub use witness::{WitnessKeypair, cosign_event_2of2, verify_2of2_witnesses};
 
@@ -24,12 +27,24 @@ mod tests {
 
     use super::*;
 
+    fn make_private_dir(path: &std::path::Path) {
+        std::fs::create_dir_all(path).expect("mkdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+    }
+
     fn temp_ledger_path(tag: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("time")
             .as_nanos();
-        std::env::temp_dir().join(format!("thesmos-attest-{tag}-{nanos}.jsonl"))
+        let dir = std::env::temp_dir().join(format!("thesmos-attest-{tag}-{nanos}"));
+        make_private_dir(&dir);
+        dir.join("ledger.jsonl")
     }
 
     #[test]
@@ -485,7 +500,7 @@ mod tests {
             .expect("time")
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("thesmos-attest-r2-n1-{nanos}"));
-        std::fs::create_dir_all(&dir).expect("mkdir");
+        make_private_dir(&dir);
         let path = dir.join("ledger.jsonl");
         let lock_path = dir.join("ledger.jsonl.lock");
         let flip_tmp = dir.join("ledger.jsonl.lock.flip-tmp");
@@ -569,5 +584,74 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devin_r3_1_and_r3_4_attest_ledger_pinned_root_and_hardlink_rejected() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("thesmos-attest-r3-{nanos}"));
+        make_private_dir(&base);
+        let state = base.join("state");
+        let shadow = base.join("shadow");
+        let swap_tmp = base.join("swap-tmp");
+        make_private_dir(&state);
+        make_private_dir(&shadow);
+
+        // R3-1: Live AttestationLedger pinned to StateRoot must NOT fork seq-1 on parent-dir swap.
+        let mut ledger =
+            AttestationLedger::open_or_create(state.join("ledger.atif")).expect("open ledger");
+        let ev1 = ledger
+            .append_event(
+                AttestationKindV1::PolicyDecision,
+                "claim-one",
+                blake3_hex(b"one"),
+                1,
+                100,
+            )
+            .expect("ev1");
+        assert_eq!(ev1.seq, 1);
+
+        std::fs::rename(&state, &swap_tmp).expect("mv state");
+        std::fs::rename(&shadow, &state).expect("mv shadow");
+        std::fs::rename(&swap_tmp, &shadow).expect("mv old state");
+
+        let ev2 = ledger
+            .append_event(
+                AttestationKindV1::PolicyDecision,
+                "claim-two",
+                blake3_hex(b"two"),
+                1,
+                101,
+            )
+            .expect("ev2");
+        assert_eq!(ev2.seq, 2, "R3-1: pinned ledger MUST advance to seq 2, never fork seq 1");
+        assert!(!state.join("ledger.atif").exists(), "swapped-in shadow dir must remain untouched");
+        let report = verify_ledger_file(shadow.join("ledger.atif"), None).expect("verify original");
+        assert_eq!(report.event_count, 2);
+
+        // R3-4: Hardlinked ledger file (st_nlink == 2) MUST fail closed without mutating victim.
+        let victim = shadow.join("victim-hardlink.atif");
+        std::fs::hard_link(shadow.join("ledger.atif"), &victim).expect("hardlink");
+        let before = std::fs::read(&victim).expect("read before");
+        assert!(AttestationLedger::open_or_create(shadow.join("ledger.atif")).is_err());
+        assert!(verify_ledger_file(shadow.join("ledger.atif"), None).is_err());
+        assert!(
+            ledger
+                .append_event(
+                    AttestationKindV1::PolicyDecision,
+                    "claim-hardlink",
+                    blake3_hex(b"hl"),
+                    1,
+                    102,
+                )
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&victim).expect("read after"), before);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

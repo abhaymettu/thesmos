@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 pub mod canonical;
 pub mod error;
 pub mod fs_guard;
@@ -10,6 +8,7 @@ pub use canonical::{
     hex_to_bytes, to_canonical_json,
 };
 pub use error::ContractError;
+pub use fs_guard::{DirIdentity, FileIdentity, StateRoot, StateRootLock};
 pub use schemas::{
     ATIF_SPEC_VERSION, AtifStepV1, AttestationEventV1, AttestationKindV1, BudgetLedgerEntryV1,
     BudgetOpV1, BudgetPoolInitConfigV1, CapabilityGrantV1, DecisionOutcome, DecisionReceiptV1,
@@ -105,6 +104,7 @@ mod tests {
         // 4. budget_ledger.v1
         let mut budget_entry = BudgetLedgerEntryV1 {
             schema_version: SCHEMA_BUDGET_LEDGER_V1.to_string(),
+            wal_id: None,
             seq: 1,
             pool_id: "root".to_string(),
             parent_pool_id: None,
@@ -377,6 +377,7 @@ mod tests {
 
         let e_none = BudgetLedgerEntryV1 {
             schema_version: SCHEMA_BUDGET_LEDGER_V1.to_string(),
+            wal_id: None,
             seq: 1,
             pool_id: "p".to_string(),
             parent_pool_id: None,

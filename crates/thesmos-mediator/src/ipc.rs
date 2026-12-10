@@ -7,7 +7,11 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use thesmos_contracts::{DecisionReceiptV1, PolicyDescribeV1, SensitivityZone, TrustTier};
+use thesmos_attest::AttestationLedger;
+use thesmos_budget::BudgetPoolManager;
+use thesmos_contracts::{
+    DecisionReceiptV1, PolicyDescribeV1, SensitivityZone, StateRoot, TrustTier,
+};
 use thesmos_policy::{
     ActionRequest, AuthorityRecord, AuthorityResolution, GrantUsageStore, MediationEffect,
     MediationStage, PolicyIr, resolve_authority_update,
@@ -18,7 +22,9 @@ use thesmos_sandbox::{
 
 use crate::capabilities::{OsCapabilityProfile, detect_os_capabilities};
 use crate::error::MediatorError;
-use crate::exec::{MediatedExecResult, MediatedExecSpec, execute_single_shot_with_grants};
+use crate::exec::{
+    MediatedExecResult, MediatedExecSpec, execute_single_shot_with_pinned_state,
+};
 
 pub const MAX_IPC_FRAME_BYTES: usize = 1_048_576;
 
@@ -46,6 +52,12 @@ pub enum MediatorRpcRequest {
         command: Vec<String>,
         #[serde(default)]
         timeout_ms: Option<u64>,
+        #[serde(default)]
+        budget_pool_id: Option<String>,
+        #[serde(default)]
+        est_microusd: u64,
+        #[serde(default)]
+        est_tokens: u64,
     },
 }
 
@@ -100,14 +112,18 @@ pub fn read_framed_json<R: Read, T: for<'de> Deserialize<'de>>(
 }
 
 /// 1:1 per-session `H1` `AF_UNIX SOCK_STREAM` mediator server.
-/// Authenticates every peer via `SO_PEERCRED` (`getpeereid` on macOS) and enforces
-/// atomic single-use capability grant consumption, hook folding, authority arbitration, and confined exec.
+/// Authenticates every peer via `SO_PEERCRED` (`getpeereid` on macOS) and holds a pinned
+/// `StateRoot` FD across operations so parent-directory `renameat2(RENAME_EXCHANGE)` cannot
+/// fork grants, budget pools, or attestation ledgers.
 #[derive(Debug)]
 pub struct SessionMediator {
     policy: PolicyIr,
     expected_uid: Option<u32>,
     extra_trusted_issuers: BTreeSet<String>,
+    state_root: Option<StateRoot>,
     grant_store: Mutex<GrantUsageStore>,
+    budget_manager: Option<Mutex<BudgetPoolManager>>,
+    attestation_ledger: Option<Mutex<AttestationLedger>>,
 }
 
 impl SessionMediator {
@@ -116,12 +132,19 @@ impl SessionMediator {
             policy,
             expected_uid: Some(current_effective_uid()),
             extra_trusted_issuers: BTreeSet::new(),
+            state_root: None,
             grant_store: Mutex::new(GrantUsageStore::in_memory()),
+            budget_manager: None,
+            attestation_ledger: None,
         }
     }
 
     pub fn expected_uid(&self) -> Option<u32> {
         self.expected_uid
+    }
+
+    pub fn state_root(&self) -> Option<&StateRoot> {
+        self.state_root.as_ref()
     }
 
     pub fn with_expected_uid(mut self, uid: u32) -> Self {
@@ -142,6 +165,44 @@ impl SessionMediator {
     pub fn with_grant_store(mut self, store: GrantUsageStore) -> Self {
         self.grant_store = Mutex::new(store);
         self
+    }
+
+    pub fn with_state_root(mut self, root: StateRoot) -> Self {
+        self.state_root = Some(root);
+        self
+    }
+
+    pub fn with_budget_manager(mut self, mgr: BudgetPoolManager) -> Self {
+        self.budget_manager = Some(Mutex::new(mgr));
+        self
+    }
+
+    pub fn with_attestation_ledger(mut self, ledger: AttestationLedger) -> Self {
+        self.attestation_ledger = Some(Mutex::new(ledger));
+        self
+    }
+
+    /// Pins `GrantUsageStore`, optional `BudgetPoolManager`, and optional `AttestationLedger`
+    /// beneath one shared `StateRoot` directory FD for the lifetime of this mediator.
+    pub fn with_pinned_state_root(
+        mut self,
+        root: StateRoot,
+        grant_file: &str,
+        budget_file: Option<&str>,
+        ledger_file: Option<&str>,
+    ) -> Result<Self, MediatorError> {
+        let grant_store = GrantUsageStore::open_in_root(root.try_clone()?, grant_file)?;
+        self.grant_store = Mutex::new(grant_store);
+        if let Some(bf) = budget_file {
+            let mgr = BudgetPoolManager::open_in_root(root.try_clone()?, bf)?;
+            self.budget_manager = Some(Mutex::new(mgr));
+        }
+        if let Some(lf) = ledger_file {
+            let ledger = AttestationLedger::open_in_root(root.try_clone()?, lf)?;
+            self.attestation_ledger = Some(Mutex::new(ledger));
+        }
+        self.state_root = Some(root);
+        Ok(self)
     }
 
     pub fn handle_request(&self, req: MediatorRpcRequest) -> MediatorRpcResponse {
@@ -191,8 +252,11 @@ impl SessionMediator {
                 sensitivity,
                 command,
                 timeout_ms,
+                budget_pool_id,
+                est_microusd,
+                est_tokens,
             } => {
-                let mut guard = match self.grant_store.lock() {
+                let mut grant_guard = match self.grant_store.lock() {
                     Ok(g) => g,
                     Err(_) => {
                         return MediatorRpcResponse::Error {
@@ -200,10 +264,36 @@ impl SessionMediator {
                         };
                     }
                 };
+                let mut budget_guard = match self.budget_manager.as_ref() {
+                    Some(m) => match m.lock() {
+                        Ok(g) => Some(g),
+                        Err(_) => {
+                            return MediatorRpcResponse::Error {
+                                message: "budget manager lock poisoned (fail-closed)".to_string(),
+                            };
+                        }
+                    },
+                    None => None,
+                };
+                let mut ledger_guard = match self.attestation_ledger.as_ref() {
+                    Some(l) => match l.lock() {
+                        Ok(g) => Some(g),
+                        Err(_) => {
+                            return MediatorRpcResponse::Error {
+                                message: "attestation ledger lock poisoned (fail-closed)"
+                                    .to_string(),
+                            };
+                        }
+                    },
+                    None => None,
+                };
                 let mut spec = MediatedExecSpec::new(principal, command);
                 spec.trust_tier = trust_tier;
                 spec.sensitivity = sensitivity;
                 spec.trusted_grant_issuers = self.extra_trusted_issuers.clone();
+                spec.budget_pool_id = budget_pool_id;
+                spec.est_microusd = est_microusd;
+                spec.est_tokens = est_tokens;
                 if let Some(ms) = timeout_ms {
                     spec.lifecycle = ProcessLifecycle::Ephemeral {
                         timeout_ms: ms,
@@ -211,7 +301,13 @@ impl SessionMediator {
                         max_output_bytes: 1_048_576,
                     };
                 }
-                match execute_single_shot_with_grants(&self.policy, &spec, None, Some(&mut guard)) {
+                match execute_single_shot_with_pinned_state(
+                    &self.policy,
+                    &spec,
+                    ledger_guard.as_deref_mut(),
+                    Some(&mut grant_guard),
+                    budget_guard.as_deref_mut(),
+                ) {
                     Ok(res) => MediatorRpcResponse::ExecResult {
                         result: Box::new(res),
                     },

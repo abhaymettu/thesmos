@@ -23,12 +23,24 @@ mod tests {
 
     use super::*;
 
+    fn make_private_dir(path: &std::path::Path) {
+        std::fs::create_dir_all(path).expect("mkdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+    }
+
     fn temp_wal_path(tag: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("time")
             .as_nanos();
-        std::env::temp_dir().join(format!("thesmos-budget-{tag}-{nanos}.wal"))
+        let dir = std::env::temp_dir().join(format!("thesmos-budget-{tag}-{nanos}"));
+        make_private_dir(&dir);
+        dir.join("budget.wal")
     }
 
     #[test]
@@ -125,6 +137,8 @@ mod tests {
             let meter_key = SigningKey::from_bytes(&[42u8; 32]);
             let meter_pub = meter_key.verifying_key().to_bytes();
             let mut proof = MeteredSettlementProof {
+                wal_id: mgr.wal_id().to_string(),
+                pool_id: "root".to_string(),
                 lease_id: "lease-1".to_string(),
                 lease_epoch: lease.lease_epoch,
                 actual_microusd: 550_000,
@@ -712,6 +726,7 @@ mod tests {
             serde_json::from_str(raw.trim()).expect("parse first");
         let mut bogus = thesmos_contracts::BudgetLedgerEntryV1 {
             schema_version: thesmos_contracts::SCHEMA_BUDGET_LEDGER_V1.to_string(),
+            wal_id: None,
             seq: 2,
             pool_id: "root".to_string(),
             parent_pool_id: None,
@@ -823,7 +838,7 @@ mod tests {
             .expect("time")
             .as_nanos();
         let n1_dir = std::env::temp_dir().join(format!("thesmos-budget-r2-n1-{nanos}"));
-        std::fs::create_dir_all(&n1_dir).expect("mkdir n1");
+        make_private_dir(&n1_dir);
         let n1_wal = n1_dir.join("budget.wal");
         {
             let mut init = BudgetPoolManager::open_or_create(&n1_wal).expect("init open");
@@ -904,7 +919,7 @@ mod tests {
             .expect("time")
             .as_nanos();
         let n2_dir = std::env::temp_dir().join(format!("thesmos-budget-r2-n2-{nanos}"));
-        std::fs::create_dir_all(&n2_dir).expect("mkdir n2");
+        make_private_dir(&n2_dir);
         let n2_wal = n2_dir.join("budget.wal");
         let mut mgr = BudgetPoolManager::open_or_create(&n2_wal).expect("open n2");
         let mut cfg = simple_pool_config("zpool");
@@ -938,6 +953,8 @@ mod tests {
         let trusted_meter = SigningKey::from_bytes(&[88u8; 32]);
         let wrong_meter = SigningKey::from_bytes(&[89u8; 32]);
         let mut forged_proof = MeteredSettlementProof {
+            wal_id: mgr.wal_id().to_string(),
+            pool_id: "zpool".to_string(),
             lease_id: "z0".to_string(),
             lease_epoch: lease.lease_epoch,
             actual_microusd: 0,
@@ -968,8 +985,9 @@ mod tests {
             .expect("time")
             .as_nanos();
         let root_dir = std::env::temp_dir().join(format!("thesmos-budget-r2-n3-{nanos}"));
+        make_private_dir(&root_dir);
         let n3a_dir = root_dir.join("n3a");
-        std::fs::create_dir_all(&n3a_dir).expect("mkdir n3a");
+        make_private_dir(&n3a_dir);
         let n3a_wal = n3a_dir.join("budget.wal");
         let victim_a = n3a_dir.join("victim-sentinel.txt");
         let sentinel = "IMPORTANT_VICTIM_SENTINEL_7321\n".repeat(8);
@@ -1001,7 +1019,7 @@ mod tests {
         );
 
         let n3b_dir = root_dir.join("n3b");
-        std::fs::create_dir_all(&n3b_dir).expect("mkdir n3b");
+        make_private_dir(&n3b_dir);
         let victim_b = n3b_dir.join("victim-wal.txt");
         std::fs::write(&victim_b, &sentinel).expect("write victim b");
         let symlink_wal = n3b_dir.join("budget.wal");
@@ -1027,5 +1045,194 @@ mod tests {
         ));
         assert!(!dangling_target.exists());
         let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devin_r3_1_red_first_parent_dir_swap_forks_live_budget() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let root_dir = std::env::temp_dir().join(format!("thesmos-r3-1-red-{nanos}"));
+        std::fs::create_dir_all(&root_dir).expect("mkdir root");
+        std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let state = root_dir.join("state");
+        let shadow = root_dir.join("shadow");
+        let swap_tmp = root_dir.join("swap-tmp");
+        std::fs::create_dir(&state).expect("mkdir state");
+        std::fs::create_dir(&shadow).expect("mkdir shadow");
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let wal = state.join("budget.wal");
+        let mut mgr = BudgetPoolManager::open_or_create(&wal).expect("open state wal");
+        let mut cfg = simple_pool_config("worker");
+        cfg.cap_calls = 1;
+        mgr.create_pool(cfg, 100).expect("create worker");
+        std::fs::copy(&wal, shadow.join("budget.wal")).expect("copy stale wal");
+        mgr.reserve("worker", "first", 1, 1, 1, 101).expect("first reserve");
+        std::fs::rename(&state, &swap_tmp).expect("move state");
+        std::fs::rename(&shadow, &state).expect("move shadow into state");
+        std::fs::rename(&swap_tmp, &shadow).expect("move old state to shadow");
+        let second = mgr.reserve("worker", "second", 1, 1, 1, 102);
+        let _ = std::fs::remove_dir_all(&root_dir);
+        assert!(
+            matches!(second, Err(BudgetError::BudgetExhausted { .. })),
+            "R3-1: swapped parent directory MUST NOT fork live BudgetPoolManager (got {second:?})"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devin_r3_2_red_first_cross_wal_meter_proof_replay() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let root_dir = std::env::temp_dir().join(format!("thesmos-r3-2-red-{nanos}"));
+        std::fs::create_dir_all(&root_dir).expect("mkdir root");
+        std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let meter = SigningKey::from_bytes(&[88u8; 32]);
+        let meter_pub = meter.verifying_key().to_bytes();
+        let wal_a = root_dir.join("meter-a.wal");
+        let mut mgr_a = BudgetPoolManager::open_or_create(&wal_a).expect("open a");
+        let mut cfg_a = simple_pool_config("pool-a");
+        cfg_a.cap_microusd = 100;
+        cfg_a.cap_calls = 100;
+        cfg_a.cap_tokens = 100;
+        mgr_a.create_pool(cfg_a, 100).expect("create a");
+        let lease_a = mgr_a.reserve("pool-a", "shared-lease", 10, 10, 10, 101).expect("reserve a");
+        let mut proof = MeteredSettlementProof {
+            wal_id: mgr_a.wal_id().to_string(),
+            pool_id: "pool-a".to_string(),
+            lease_id: lease_a.lease_id.clone(),
+            lease_epoch: lease_a.lease_epoch,
+            actual_microusd: 1,
+            actual_calls: 1,
+            actual_tokens: 1,
+            signature_hex: String::new(),
+        };
+        proof.signature_hex = bytes_to_hex(&meter.sign(&proof.signing_bytes()).to_bytes());
+        mgr_a.settle_with_meter_proof(&proof, &meter_pub, 102).expect("valid settle a");
+
+        // Same-WAL cross-pool replay MUST fail closed even with matching wal_id.
+        let mut cfg_a2 = simple_pool_config("pool-a2");
+        cfg_a2.cap_microusd = 100;
+        cfg_a2.cap_calls = 100;
+        cfg_a2.cap_tokens = 100;
+        mgr_a.create_pool(cfg_a2, 102).expect("create a2");
+        let lease_a2 = mgr_a.reserve("pool-a2", "lease-a2", 10, 10, 10, 103).expect("reserve a2");
+        let mut wrong_pool_proof = MeteredSettlementProof {
+            wal_id: mgr_a.wal_id().to_string(),
+            pool_id: "pool-a".to_string(),
+            lease_id: lease_a2.lease_id.clone(),
+            lease_epoch: lease_a2.lease_epoch,
+            actual_microusd: 1,
+            actual_calls: 1,
+            actual_tokens: 1,
+            signature_hex: String::new(),
+        };
+        wrong_pool_proof.signature_hex =
+            bytes_to_hex(&meter.sign(&wrong_pool_proof.signing_bytes()).to_bytes());
+        assert!(matches!(
+            mgr_a.settle_with_meter_proof(&wrong_pool_proof, &meter_pub, 104),
+            Err(BudgetError::InvalidMeterProof(_))
+        ));
+        assert_eq!(mgr_a.pool("pool-a2").expect("pool-a2").reserved_microusd, 10);
+
+        let wal_b = root_dir.join("meter-b.wal");
+        let mut mgr_b = BudgetPoolManager::open_or_create(&wal_b).expect("open b");
+        assert_ne!(mgr_a.wal_id(), mgr_b.wal_id(), "distinct WALs must have distinct CSPRNG wal_ids");
+        let mut cfg_b = simple_pool_config("pool-b");
+        cfg_b.cap_microusd = 100;
+        cfg_b.cap_calls = 100;
+        cfg_b.cap_tokens = 100;
+        mgr_b.create_pool(cfg_b, 100).expect("create b");
+        let _lease_b = mgr_b.reserve("pool-b", "shared-lease", 10, 10, 10, 101).expect("reserve b");
+        let cross = mgr_b.settle_with_meter_proof(&proof, &meter_pub, 102);
+        let pool_b = mgr_b.pool("pool-b").expect("pool-b");
+        assert_eq!(pool_b.reserved_microusd, 10, "pool-b must stay fully reserved after rejected replay");
+        assert_eq!(pool_b.reserved_calls, 10);
+        assert_eq!(pool_b.reserved_tokens, 10);
+        assert_eq!(pool_b.spent_microusd, 0);
+        let _ = std::fs::remove_dir_all(&root_dir);
+        assert!(
+            matches!(cross, Err(BudgetError::InvalidMeterProof(_))),
+            "R3-2: cross-pool/cross-WAL proof MUST fail closed (got {cross:?})"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devin_r3_3_red_first_zero_reserve_on_enforced_and_exhausted_pool() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let root_dir = std::env::temp_dir().join(format!("thesmos-r3-3-red-{nanos}"));
+        std::fs::create_dir_all(&root_dir).expect("mkdir root");
+        std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let zwal = root_dir.join("zero.wal");
+        let mut zmgr = BudgetPoolManager::open_or_create(&zwal).expect("open z");
+        let mut zcfg = simple_pool_config("zpool");
+        zcfg.cap_microusd = 5;
+        zcfg.cap_calls = 5;
+        zcfg.cap_tokens = 5;
+        zmgr.create_pool(zcfg, 100).expect("create zpool");
+        let zero_fresh = zmgr.reserve("zpool", "zero-fresh", 0, 0, 0, 101);
+        let zero_partial_usd = zmgr.reserve("zpool", "zero-usd", 0, 1, 1, 101);
+        let zero_partial_calls = zmgr.reserve("zpool", "zero-calls", 1, 0, 1, 101);
+        let zero_partial_tokens = zmgr.reserve("zpool", "zero-tok", 1, 1, 0, 101);
+        assert!(zero_partial_usd.is_err());
+        assert!(zero_partial_calls.is_err());
+        assert!(zero_partial_tokens.is_err());
+        let full = zmgr.reserve("zpool", "full", 5, 5, 5, 102).expect("reserve full");
+        zmgr.settle("full", full.lease_epoch, 5, 5, 5, 103).expect("settle full");
+        let zero_exhausted = zmgr.reserve("zpool", "zero-exhausted", 0, 0, 0, 104);
+        let _ = std::fs::remove_dir_all(&root_dir);
+        assert!(
+            zero_fresh.is_err() && zero_exhausted.is_err(),
+            "R3-3: all-zero reserves MUST fail closed (fresh={zero_fresh:?}, exhausted={zero_exhausted:?})"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devin_r3_4_red_first_hardlinked_wal_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let root_dir = std::env::temp_dir().join(format!("thesmos-r3-4-red-{nanos}"));
+        std::fs::create_dir_all(&root_dir).expect("mkdir root");
+        std::fs::set_permissions(&root_dir, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let hl_wal = root_dir.join("hl.wal");
+        let hl_victim = root_dir.join("hl-victim.wal");
+        {
+            let mut hm = BudgetPoolManager::open_or_create(&hl_wal).expect("open hl");
+            hm.create_pool(simple_pool_config("hlpool"), 100).expect("create hl");
+        }
+        std::fs::hard_link(&hl_wal, &hl_victim).expect("hardlink");
+        let before = std::fs::read(&hl_victim).expect("read victim");
+        let hl_open = BudgetPoolManager::open_or_create(&hl_wal);
+        let after = std::fs::read(&hl_victim).expect("read victim after");
+        let _ = std::fs::remove_dir_all(&root_dir);
+        assert!(
+            hl_open.is_err(),
+            "R3-4: hardlinked WAL st_nlink==2 MUST fail closed (got {hl_open:?})"
+        );
+        assert_eq!(before, after, "R3-4: victim hardlink must not be mutated");
     }
 }

@@ -32,6 +32,11 @@ impl TempDir {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("thesmos-devin-cli-{tag}-{nanos}-{n}"));
         fs::create_dir_all(&path).expect("mkdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        }
         Self { path }
     }
 
@@ -288,11 +293,11 @@ fn multiprocess_120_way_budget_reserve_storm_cap_calls_1() {
                 "--lease",
                 &format!("l-{i}"),
                 "--microusd",
-                "0",
+                "1",
                 "--calls",
                 "1",
                 "--tokens",
-                "0",
+                "1",
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -603,11 +608,11 @@ fn devin_r2_cli_n1_lock_symlink_flip_storm() {
                     "--lease",
                     &format!("n1-{i}"),
                     "--microusd",
-                    "0",
+                    "1",
                     "--calls",
                     "1",
                     "--tokens",
-                    "0",
+                    "1",
                 ])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -787,7 +792,11 @@ fn devin_r2_cli_n3_tmp_and_wal_symlink_attacks() {
             "vp",
             "--lease",
             "after-recovery",
+            "--microusd",
+            "1",
             "--calls",
+            "1",
+            "--tokens",
             "1",
         ])
         .output()
@@ -818,11 +827,389 @@ fn devin_r2_cli_n3_tmp_and_wal_symlink_attacks() {
             "vp",
             "--lease",
             "sym-fail",
+            "--microusd",
+            "1",
             "--calls",
+            "1",
+            "--tokens",
             "1",
         ])
         .output()
         .expect("symlink wal reserve");
     assert_eq!(sym_probe.status.code(), Some(2));
     assert_eq!(fs::read_to_string(&victim).expect("read victim after sym"), sentinel);
+}
+
+#[cfg(unix)]
+#[test]
+fn devin_r3_cli_zero_reserve_hardlink_and_non_0700_state_root_rejected() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = TempDir::new("r3-cli-gates");
+    let wal = dir.path().join("settle.wal");
+    assert!(
+        Command::new(thesmos_bin())
+            .args([
+                "budget",
+                "init",
+                "--wal",
+                &wal.display().to_string(),
+                "--pool",
+                "settlepool",
+                "--cap-microusd",
+                "5",
+                "--cap-calls",
+                "5",
+                "--cap-tokens",
+                "5",
+            ])
+            .status()
+            .expect("init settlepool")
+            .success()
+    );
+
+    // R3-3a: All-zero reserve on fresh enforced pool fails closed (rc == 2).
+    let zero_fresh = Command::new(thesmos_bin())
+        .args([
+            "budget",
+            "reserve",
+            "--wal",
+            &wal.display().to_string(),
+            "--pool",
+            "settlepool",
+            "--lease",
+            "zero-fresh",
+            "--microusd",
+            "0",
+            "--calls",
+            "0",
+            "--tokens",
+            "0",
+        ])
+        .output()
+        .expect("zero reserve fresh");
+    assert_eq!(zero_fresh.status.code(), Some(2));
+
+    // R3-3b: Valid nonzero reserve -> exact settle succeeds, then all-zero reserve on exhausted pool fails closed.
+    let res = Command::new(thesmos_bin())
+        .args([
+            "budget",
+            "reserve",
+            "--wal",
+            &wal.display().to_string(),
+            "--pool",
+            "settlepool",
+            "--lease",
+            "main",
+            "--microusd",
+            "5",
+            "--calls",
+            "5",
+            "--tokens",
+            "5",
+        ])
+        .output()
+        .expect("reserve 5/5/5");
+    assert!(res.status.success(), "{}", String::from_utf8_lossy(&res.stderr));
+    let st = Command::new(thesmos_bin())
+        .args([
+            "budget",
+            "settle",
+            "--wal",
+            &wal.display().to_string(),
+            "--lease",
+            "main",
+            "--epoch",
+            "1",
+            "--microusd",
+            "5",
+            "--calls",
+            "5",
+            "--tokens",
+            "5",
+        ])
+        .output()
+        .expect("exact settle 5/5/5");
+    assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+    let zero_exhausted = Command::new(thesmos_bin())
+        .args([
+            "budget",
+            "reserve",
+            "--wal",
+            &wal.display().to_string(),
+            "--pool",
+            "settlepool",
+            "--lease",
+            "zero-after-exhaust",
+            "--microusd",
+            "0",
+            "--calls",
+            "0",
+            "--tokens",
+            "0",
+        ])
+        .output()
+        .expect("zero reserve exhausted");
+    assert_eq!(zero_exhausted.status.code(), Some(2));
+
+    // R3-4: Hardlinked WAL (st_nlink == 2) fails closed without mutating victim hardlink.
+    let hl_wal = dir.path().join("hl.wal");
+    let hl_victim = dir.path().join("hl-victim.wal");
+    assert!(
+        Command::new(thesmos_bin())
+            .args([
+                "budget",
+                "init",
+                "--wal",
+                &hl_wal.display().to_string(),
+                "--pool",
+                "hlp",
+                "--cap-microusd",
+                "100",
+                "--cap-calls",
+                "2",
+                "--cap-tokens",
+                "100",
+            ])
+            .status()
+            .expect("init hl")
+            .success()
+    );
+    fs::hard_link(&hl_wal, &hl_victim).expect("hardlink");
+    let before = fs::read(&hl_victim).expect("read before");
+    let hl_res = Command::new(thesmos_bin())
+        .args([
+            "budget",
+            "reserve",
+            "--wal",
+            &hl_wal.display().to_string(),
+            "--pool",
+            "hlp",
+            "--lease",
+            "hl-probe",
+            "--microusd",
+            "1",
+            "--calls",
+            "1",
+            "--tokens",
+            "1",
+        ])
+        .output()
+        .expect("hardlink reserve");
+    assert_eq!(hl_res.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&hl_res.stderr).contains("multi-linked"),
+        "expected multi-linked error, got: {}",
+        String::from_utf8_lossy(&hl_res.stderr)
+    );
+    assert_eq!(fs::read(&hl_victim).expect("read after"), before);
+
+    // R3-1c: Non-0700 state root and symlinked ancestor fail closed cleanly.
+    let loose_dir = dir.path().join("loose-755");
+    fs::create_dir(&loose_dir).expect("mkdir loose");
+    fs::set_permissions(&loose_dir, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    let loose_init = Command::new(thesmos_bin())
+        .args([
+            "budget",
+            "init",
+            "--wal",
+            &loose_dir.join("budget.wal").display().to_string(),
+            "--pool",
+            "p",
+        ])
+        .output()
+        .expect("loose init");
+    assert_eq!(loose_init.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&loose_init.stderr).contains("non-0700"),
+        "expected non-0700 error, got: {}",
+        String::from_utf8_lossy(&loose_init.stderr)
+    );
+
+    let real_anc = dir.path().join("real-anc");
+    fs::create_dir(&real_anc).expect("mkdir real");
+    fs::set_permissions(&real_anc, fs::Permissions::from_mode(0o700)).expect("chmod real");
+    let real_leaf = real_anc.join("leaf");
+    fs::create_dir(&real_leaf).expect("mkdir leaf");
+    fs::set_permissions(&real_leaf, fs::Permissions::from_mode(0o700)).expect("chmod leaf");
+    let sym_anc = dir.path().join("sym-anc");
+    symlink(&real_anc, &sym_anc).expect("symlink anc");
+    let sym_init = Command::new(thesmos_bin())
+        .args([
+            "budget",
+            "init",
+            "--wal",
+            &sym_anc.join("leaf").join("budget.wal").display().to_string(),
+            "--pool",
+            "p",
+        ])
+        .output()
+        .expect("sym anc init");
+    assert_eq!(sym_init.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&sym_init.stderr).contains("symlinked"),
+        "expected symlinked ancestor error, got: {}",
+        String::from_utf8_lossy(&sym_init.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn write_r3_mediator_bundle(dir: &Path, pk_hex: &str, echo_str: &str) -> PathBuf {
+    let mut issuers = BTreeSet::new();
+    issuers.insert(pk_hex.to_string());
+    let bundle = PolicyBundleV1 {
+        schema_version: SCHEMA_POLICY_BUNDLE_V1.to_string(),
+        bundle_id: "r3-mediate-exchange".to_string(),
+        default_effect: RuleEffect::Forbid,
+        rules: vec![
+            PolicyRuleV1 {
+                id: "grant-read".to_string(),
+                effect: RuleEffect::Permit,
+                event: "PreToolUse".to_string(),
+                principal_pattern: "agent:*".to_string(),
+                action_pattern: "fs.read".to_string(),
+                resource_pattern: "/probe/*".to_string(),
+                min_trust_tier: TrustTier::L0Shadow,
+                max_sensitivity: SensitivityZone::ZoneB,
+                require_grant: true,
+                invariant_ids: vec!["S3".to_string()],
+                runtimes: vec!["claude".to_string()],
+                summary: "Grant read".to_string(),
+            },
+            PolicyRuleV1 {
+                id: "allow-echo".to_string(),
+                effect: RuleEffect::Permit,
+                event: "PreToolUse".to_string(),
+                principal_pattern: "agent:*".to_string(),
+                action_pattern: "proc.exec".to_string(),
+                resource_pattern: echo_str.to_string(),
+                min_trust_tier: TrustTier::L0Shadow,
+                max_sensitivity: SensitivityZone::ZoneB,
+                require_grant: false,
+                invariant_ids: vec!["S1".to_string()],
+                runtimes: vec!["claude".to_string()],
+                summary: "Allow echo".to_string(),
+            },
+        ],
+        hooks: vec![],
+        p0_null_violation_rate: 0.01,
+        alpha: 0.01,
+        trusted_grant_issuers: issuers,
+    };
+    let bundle_path = dir.join("bundle.json");
+    fs::write(&bundle_path, to_canonical_json(&bundle).expect("bundle json"))
+        .expect("write bundle");
+    bundle_path
+}
+
+#[cfg(target_os = "linux")]
+fn call_mediate_rpc(sock: &Path, req_json: &str) -> String {
+    let out = Command::new(thesmos_bin())
+        .args([
+            "mediate",
+            "call",
+            "--socket",
+            &sock.display().to_string(),
+            "--request",
+            req_json,
+        ])
+        .output()
+        .expect("mediate call");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn devin_r3_1_cli_live_mediator_state_root_survives_renameat2_exchange() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("r3-mediate-exchange");
+    let state = dir.path().join("state");
+    let shadow = dir.path().join("shadow");
+    fs::create_dir(&state).expect("mkdir state");
+    fs::create_dir(&shadow).expect("mkdir shadow");
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).expect("chmod state");
+    fs::set_permissions(&shadow, fs::Permissions::from_mode(0o700)).expect("chmod shadow");
+
+    let wal = state.join("budget.wal");
+    assert!(
+        Command::new(thesmos_bin())
+            .args([
+                "budget", "init", "--wal", &wal.display().to_string(),
+                "--pool", "worker", "--cap-microusd", "100", "--cap-calls", "1", "--cap-tokens", "100",
+            ])
+            .status()
+            .expect("init wal")
+            .success()
+    );
+    fs::copy(&wal, shadow.join("budget.wal")).expect("copy stale wal");
+
+    let key = SigningKey::from_bytes(&[61u8; 32]);
+    let pk_hex = bytes_to_hex(&key.verifying_key().to_bytes());
+    let echo_str = canonical_echo();
+    let bundle_path = write_r3_mediator_bundle(dir.path(), &pk_hex, &echo_str);
+
+    let sock = dir.path().join("r3.sock");
+    let server = Command::new(thesmos_bin())
+        .args([
+            "mediate", "--bundle", &bundle_path.display().to_string(),
+            "--socket", &sock.display().to_string(),
+            "--state-root", &state.display().to_string(),
+            "--budget-wal-name", "budget.wal",
+            "--ledger-name", "ledger.atif",
+            "--max-requests", "4",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mediate");
+    for _ in 0..80 {
+        if sock.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(sock.exists(), "mediator socket did not appear");
+
+    let grant = make_signed_grant(&key, "r3-ipc-once", "fs.read", "/probe", 1, 2_500_000_000);
+    let eval_req = serde_json::json!({
+        "method": "evaluate_policy",
+        "request": {
+            "request_id": "r3-eval", "event": "PreToolUse", "principal": "agent:atk",
+            "action": "fs.read", "resource": "/probe/secret", "trust_tier": "L1_STAGE_GATED",
+            "sensitivity": "zone_a", "symlink_escape_marker": false, "grant": grant, "now_unix": 0
+        }
+    })
+    .to_string();
+    let exec_req = serde_json::json!({
+        "method": "execute_command", "principal": "agent:atk", "trust_tier": "L1_STAGE_GATED",
+        "sensitivity": "zone_a", "command": [echo_str, "r3-ipc"],
+        "budget_pool_id": "worker", "est_microusd": 1, "est_tokens": 1
+    })
+    .to_string();
+
+    assert!(call_mediate_rpc(&sock, &eval_req).contains("\"decision\":\"allow\""));
+    let e1 = call_mediate_rpc(&sock, &exec_req);
+    assert!(e1.contains("\"allowed\":true") && e1.contains("\"seq\":1"), "e1={e1}");
+
+    let swap_status = Command::new("python3")
+        .args([
+            "-c",
+            "import ctypes, os, sys; libc=ctypes.CDLL(None, use_errno=True); rc=libc.syscall(316, -100, os.fsencode(sys.argv[1]), -100, os.fsencode(sys.argv[2]), 2); assert rc == 0, ctypes.get_errno()",
+            &state.display().to_string(),
+            &shadow.display().to_string(),
+        ])
+        .status()
+        .expect("run renameat2 exchange");
+    assert!(swap_status.success(), "renameat2(RENAME_EXCHANGE) failed");
+
+    assert!(call_mediate_rpc(&sock, &eval_req).contains("\"decision\":\"deny\""));
+    let e2 = call_mediate_rpc(&sock, &exec_req);
+    assert!(e2.contains("\"allowed\":false") && e2.contains("\"seq\":2"), "e2={e2}");
+
+    let srv_out = server.wait_with_output().expect("wait mediate");
+    assert!(srv_out.status.success(), "mediator failed: {}", String::from_utf8_lossy(&srv_out.stderr));
+    assert!(!state.join("grant_usage.jsonl").exists());
+    assert!(!state.join("ledger.atif").exists());
 }

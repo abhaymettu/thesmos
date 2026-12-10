@@ -2,13 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thesmos_contracts::fs_guard::{
-    FileIdentity, ParentDirLock, atomic_rewrite_regular_file, ensure_parent_dir_exists,
-    inspect_regular_file_nofollow, open_regular_append_nofollow, open_regular_read_nofollow,
+    FileIdentity, StateRoot, StateRootLock, generate_csprng_hex_256, validate_single_file_name,
 };
 use thesmos_contracts::{
     BudgetLedgerEntryV1, BudgetOpV1, BudgetPoolInitConfigV1, CanonicalEncoder, CapabilityGrantV1,
@@ -56,9 +55,11 @@ pub struct ActiveLease {
 }
 
 /// Cryptographically authenticated metering proof issued by an independent mediator cost meter,
-/// permitting downward settlement (`actual < reserved`) only when signed by a trusted meter key.
+/// bound to `(wal_id, pool_id, lease_id, lease_epoch)` so a proof can never replay across pools or WALs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MeteredSettlementProof {
+    pub wal_id: String,
+    pub pool_id: String,
     pub lease_id: String,
     pub lease_epoch: u64,
     pub actual_microusd: u64,
@@ -69,7 +70,9 @@ pub struct MeteredSettlementProof {
 
 impl MeteredSettlementProof {
     pub fn signing_bytes(&self) -> Vec<u8> {
-        let mut enc = CanonicalEncoder::new(b"thesmos.metered_settlement.v1");
+        let mut enc = CanonicalEncoder::new(b"thesmos.metered_settlement.v2");
+        enc.write_str(&self.wal_id);
+        enc.write_str(&self.pool_id);
         enc.write_str(&self.lease_id);
         enc.write_u64(self.lease_epoch);
         enc.write_u64(self.actual_microusd);
@@ -81,6 +84,8 @@ impl MeteredSettlementProof {
 
 #[derive(Debug)]
 struct SettleParams<'a> {
+    expected_wal_id: Option<&'a str>,
+    expected_pool_id: Option<&'a str>,
     lease_id: &'a str,
     lease_epoch: u64,
     actual_microusd: u64,
@@ -107,11 +112,14 @@ struct AppendEntryParams<'a> {
     timestamp_unix: u64,
 }
 
-/// Two-tier WAL-backed hierarchical `BudgetPool` with atomic write-before-exec reservations,
-/// `lease_epoch` fencing, crash recovery, and demotion-only Ville martingale supervision.
+/// Two-tier WAL-backed hierarchical `BudgetPool` pinned to a `StateRoot` directory FD,
+/// with atomic write-before-exec reservations, `lease_epoch` fencing, crash recovery,
+/// CSPRNG per-WAL identity binding, and demotion-only Ville martingale supervision.
 #[derive(Debug)]
 pub struct BudgetPoolManager {
-    wal_path: PathBuf,
+    root: StateRoot,
+    wal_name: String,
+    wal_id: String,
     pools: BTreeMap<String, PoolState>,
     active_leases: BTreeMap<String, ActiveLease>,
     seen_leases: BTreeSet<String>,
@@ -123,9 +131,11 @@ pub struct BudgetPoolManager {
 }
 
 impl BudgetPoolManager {
-    fn empty_for_path(wal_path: PathBuf) -> Self {
+    fn empty_in_root(root: StateRoot, wal_name: String, wal_id: String) -> Self {
         Self {
-            wal_path,
+            root,
+            wal_name,
+            wal_id,
             pools: BTreeMap::new(),
             active_leases: BTreeMap::new(),
             seen_leases: BTreeSet::new(),
@@ -137,15 +147,30 @@ impl BudgetPoolManager {
         }
     }
 
-    pub fn open_or_create(wal_path: impl AsRef<Path>) -> Result<Self, BudgetError> {
-        let wal_path = wal_path.as_ref().to_path_buf();
-        ensure_parent_dir_exists(&wal_path)?;
-        let lock = ParentDirLock::acquire_exclusive(&wal_path)?;
-        let mut mgr = Self::empty_for_path(wal_path.clone());
-        if inspect_regular_file_nofollow(&wal_path)?.is_some() {
+    /// Opens or creates a budget WAL strictly beneath a pinned `StateRoot` directory FD.
+    pub fn open_in_root(
+        root: StateRoot,
+        wal_name: impl Into<String>,
+    ) -> Result<Self, BudgetError> {
+        let wal_name = wal_name.into();
+        validate_single_file_name(&wal_name)?;
+        let lock = root.lock_exclusive()?;
+        let wal_id = generate_csprng_hex_256()?;
+        let mut mgr = Self::empty_in_root(root, wal_name, wal_id);
+        if mgr.root.inspect_regular_file(&mgr.wal_name)?.is_some() {
             mgr.recover_from_wal_locked(&lock)?;
         }
         Ok(mgr)
+    }
+
+    pub fn open_or_create(wal_path: impl AsRef<Path>) -> Result<Self, BudgetError> {
+        let (root, wal_name) = StateRoot::open_for_state_path(wal_path, true)?;
+        Self::open_in_root(root, wal_name)
+    }
+
+    /// Returns the CSPRNG 256-bit ledger identity persisted in the WAL's first record.
+    pub fn wal_id(&self) -> &str {
+        &self.wal_id
     }
 
     pub fn create_pool(
@@ -153,7 +178,7 @@ impl BudgetPoolManager {
         config: PoolConfig,
         now_unix: u64,
     ) -> Result<BudgetLedgerEntryV1, BudgetError> {
-        let lock = ParentDirLock::acquire_exclusive(&self.wal_path)?;
+        let lock = self.root.lock_exclusive()?;
         self.sync_from_wal_locked(&lock)?;
         if self.pools.contains_key(&config.pool_id) {
             return Err(BudgetError::PoolAlreadyExists(config.pool_id));
@@ -221,12 +246,13 @@ impl BudgetPoolManager {
         est_tokens: u64,
         now_unix: u64,
     ) -> Result<ActiveLease, BudgetError> {
-        let lock = ParentDirLock::acquire_exclusive(&self.wal_path)?;
+        let lock = self.root.lock_exclusive()?;
         self.sync_from_wal_locked(&lock)?;
         if self.seen_leases.contains(lease_id) {
             return Err(BudgetError::DoubleSpendRejected(lease_id.to_string()));
         }
         let ancestry = self.ancestry_chain(pool_id)?;
+        let mut any_enforced_cap = false;
         for anc_id in &ancestry {
             let state = self
                 .pools
@@ -235,30 +261,89 @@ impl BudgetPoolManager {
             if state.config.cap_microusd > 0 && !state.config.can_report_cost {
                 return Err(BudgetError::PricingUnavailable(anc_id.clone()));
             }
-            if state.spent_microusd.saturating_add(state.reserved_microusd).saturating_add(est_microusd)
-                > state.config.cap_microusd
-            {
+            if state.config.cap_microusd > 0 {
+                any_enforced_cap = true;
+                let committed = state.spent_microusd.saturating_add(state.reserved_microusd);
+                if committed >= state.config.cap_microusd {
+                    return Err(BudgetError::BudgetExhausted {
+                        pool_id: anc_id.clone(),
+                        detail: "microusd cap exceeded".to_string(),
+                    });
+                }
+                if est_microusd == 0 {
+                    return Err(BudgetError::InvalidParameter(format!(
+                        "pool '{anc_id}' enforces cap_microusd > 0; nonzero conservative est_microusd required"
+                    )));
+                }
+            }
+            if state.config.cap_calls > 0 {
+                any_enforced_cap = true;
+                let committed = state.spent_calls.saturating_add(state.reserved_calls);
+                if committed >= state.config.cap_calls {
+                    return Err(BudgetError::BudgetExhausted {
+                        pool_id: anc_id.clone(),
+                        detail: "calls cap exceeded".to_string(),
+                    });
+                }
+                if est_calls == 0 {
+                    return Err(BudgetError::InvalidParameter(format!(
+                        "pool '{anc_id}' enforces cap_calls > 0; nonzero conservative est_calls required"
+                    )));
+                }
+            }
+            if state.config.cap_tokens > 0 {
+                any_enforced_cap = true;
+                let committed = state.spent_tokens.saturating_add(state.reserved_tokens);
+                if committed >= state.config.cap_tokens {
+                    return Err(BudgetError::BudgetExhausted {
+                        pool_id: anc_id.clone(),
+                        detail: "tokens cap exceeded".to_string(),
+                    });
+                }
+                if est_tokens == 0 {
+                    return Err(BudgetError::InvalidParameter(format!(
+                        "pool '{anc_id}' enforces cap_tokens > 0; nonzero conservative est_tokens required"
+                    )));
+                }
+            }
+            let next_usd = state
+                .spent_microusd
+                .checked_add(state.reserved_microusd)
+                .and_then(|v| v.checked_add(est_microusd));
+            if next_usd.is_none_or(|v| v > state.config.cap_microusd) {
                 return Err(BudgetError::BudgetExhausted {
                     pool_id: anc_id.clone(),
                     detail: "microusd cap exceeded".to_string(),
                 });
             }
-            if state.spent_calls.saturating_add(state.reserved_calls).saturating_add(est_calls)
-                > state.config.cap_calls
-            {
+            let next_calls = state
+                .spent_calls
+                .checked_add(state.reserved_calls)
+                .and_then(|v| v.checked_add(est_calls));
+            if next_calls.is_none_or(|v| v > state.config.cap_calls) {
                 return Err(BudgetError::BudgetExhausted {
                     pool_id: anc_id.clone(),
                     detail: "calls cap exceeded".to_string(),
                 });
             }
-            if state.spent_tokens.saturating_add(state.reserved_tokens).saturating_add(est_tokens)
-                > state.config.cap_tokens
-            {
+            let next_tokens = state
+                .spent_tokens
+                .checked_add(state.reserved_tokens)
+                .and_then(|v| v.checked_add(est_tokens));
+            if next_tokens.is_none_or(|v| v > state.config.cap_tokens) {
                 return Err(BudgetError::BudgetExhausted {
                     pool_id: anc_id.clone(),
                     detail: "tokens cap exceeded".to_string(),
                 });
             }
+        }
+        if est_microusd == 0 && est_calls == 0 && est_tokens == 0 {
+            let detail = if any_enforced_cap {
+                "all-zero budget reservation rejected on enforced pool"
+            } else {
+                "all-zero budget reservation rejected; nonzero conservative estimates required"
+            };
+            return Err(BudgetError::InvalidParameter(detail.to_string()));
         }
 
         let epoch = self.next_epoch;
@@ -339,6 +424,8 @@ impl BudgetPoolManager {
         now_unix: u64,
     ) -> Result<BudgetLedgerEntryV1, BudgetError> {
         self.settle_internal(SettleParams {
+            expected_wal_id: None,
+            expected_pool_id: None,
             lease_id,
             lease_epoch,
             actual_microusd,
@@ -350,8 +437,9 @@ impl BudgetPoolManager {
     }
 
     /// Phase 2 (mediator-metered): Settles an active lease with a cryptographically verified
-    /// Ed25519 `MeteredSettlementProof`, permitting verified actuals below the reserved estimate
-    /// while still enforcing `lease_epoch` fencing and ancestry hard caps.
+    /// Ed25519 `MeteredSettlementProof` bound to `(wal_id, pool_id, lease_id, lease_epoch)`,
+    /// permitting verified actuals below the reserved estimate while enforcing context binding,
+    /// `lease_epoch` fencing, and ancestry hard caps.
     pub fn settle_with_meter_proof(
         &mut self,
         proof: &MeteredSettlementProof,
@@ -372,6 +460,8 @@ impl BudgetPoolManager {
                 BudgetError::InvalidMeterProof("invalid Ed25519 meter signature".to_string())
             })?;
         self.settle_internal(SettleParams {
+            expected_wal_id: Some(&proof.wal_id),
+            expected_pool_id: Some(&proof.pool_id),
             lease_id: &proof.lease_id,
             lease_epoch: proof.lease_epoch,
             actual_microusd: proof.actual_microusd,
@@ -386,13 +476,30 @@ impl BudgetPoolManager {
         &mut self,
         params: SettleParams<'_>,
     ) -> Result<BudgetLedgerEntryV1, BudgetError> {
-        let lock = ParentDirLock::acquire_exclusive(&self.wal_path)?;
+        let lock = self.root.lock_exclusive()?;
         self.sync_from_wal_locked(&lock)?;
+        if let Some(expected_wal_id) = params.expected_wal_id
+            && expected_wal_id != self.wal_id
+        {
+            return Err(BudgetError::InvalidMeterProof(format!(
+                "meter proof wal_id '{expected_wal_id}' does not match ledger wal_id '{}'",
+                self.wal_id
+            )));
+        }
         let lease = self
             .active_leases
             .get(params.lease_id)
             .cloned()
             .ok_or_else(|| BudgetError::DoubleSpendRejected(params.lease_id.to_string()))?;
+
+        if let Some(expected_pool_id) = params.expected_pool_id
+            && expected_pool_id != lease.pool_id
+        {
+            return Err(BudgetError::InvalidMeterProof(format!(
+                "meter proof pool_id '{expected_pool_id}' does not match lease pool_id '{}'",
+                lease.pool_id
+            )));
+        }
 
         if lease.lease_epoch != params.lease_epoch {
             return Err(BudgetError::LeaseFenced {
@@ -438,25 +545,34 @@ impl BudgetPoolManager {
             if state.config.cap_microusd > 0 && !state.config.can_report_cost {
                 return Err(BudgetError::PricingUnavailable(anc_id.clone()));
             }
-            let next_spent_usd = state.spent_microusd.saturating_add(params.actual_microusd);
             let next_res_usd = state.reserved_microusd.saturating_sub(lease.est_microusd);
-            if next_spent_usd.saturating_add(next_res_usd) > state.config.cap_microusd {
+            let next_total_usd = state
+                .spent_microusd
+                .checked_add(params.actual_microusd)
+                .and_then(|v| v.checked_add(next_res_usd));
+            if next_total_usd.is_none_or(|v| v > state.config.cap_microusd) {
                 return Err(BudgetError::BudgetExhausted {
                     pool_id: anc_id.clone(),
                     detail: "actual microusd exceeds cap".to_string(),
                 });
             }
-            let next_spent_calls = state.spent_calls.saturating_add(params.actual_calls);
             let next_res_calls = state.reserved_calls.saturating_sub(lease.est_calls);
-            if next_spent_calls.saturating_add(next_res_calls) > state.config.cap_calls {
+            let next_total_calls = state
+                .spent_calls
+                .checked_add(params.actual_calls)
+                .and_then(|v| v.checked_add(next_res_calls));
+            if next_total_calls.is_none_or(|v| v > state.config.cap_calls) {
                 return Err(BudgetError::BudgetExhausted {
                     pool_id: anc_id.clone(),
                     detail: "actual calls exceeds cap".to_string(),
                 });
             }
-            let next_spent_tokens = state.spent_tokens.saturating_add(params.actual_tokens);
             let next_res_tokens = state.reserved_tokens.saturating_sub(lease.est_tokens);
-            if next_spent_tokens.saturating_add(next_res_tokens) > state.config.cap_tokens {
+            let next_total_tokens = state
+                .spent_tokens
+                .checked_add(params.actual_tokens)
+                .and_then(|v| v.checked_add(next_res_tokens));
+            if next_total_tokens.is_none_or(|v| v > state.config.cap_tokens) {
                 return Err(BudgetError::BudgetExhausted {
                     pool_id: anc_id.clone(),
                     detail: "actual tokens exceeds cap".to_string(),
@@ -527,7 +643,7 @@ impl BudgetPoolManager {
         lease_epoch: u64,
         now_unix: u64,
     ) -> Result<BudgetLedgerEntryV1, BudgetError> {
-        let lock = ParentDirLock::acquire_exclusive(&self.wal_path)?;
+        let lock = self.root.lock_exclusive()?;
         self.sync_from_wal_locked(&lock)?;
         let lease = self
             .active_leases
@@ -586,7 +702,7 @@ impl BudgetPoolManager {
         violation: bool,
         now_unix: u64,
     ) -> Result<MartingaleStepOutcome, BudgetError> {
-        let lock = ParentDirLock::acquire_exclusive(&self.wal_path)?;
+        let lock = self.root.lock_exclusive()?;
         self.sync_from_wal_locked(&lock)?;
         let (next_martingale, outcome, parent_id, snapshot) = {
             let state = self
@@ -637,7 +753,7 @@ impl BudgetPoolManager {
         human_pubkey: &[u8; 32],
         now_unix: u64,
     ) -> Result<TrustTier, BudgetError> {
-        let lock = ParentDirLock::acquire_exclusive(&self.wal_path)?;
+        let lock = self.root.lock_exclusive()?;
         self.sync_from_wal_locked(&lock)?;
         grant.validate()?;
         if grant.subject != pool_id {
@@ -787,8 +903,8 @@ impl BudgetPoolManager {
         Ok(chain)
     }
 
-    fn sync_from_wal_locked(&mut self, lock: &ParentDirLock) -> Result<(), BudgetError> {
-        let Some(meta) = inspect_regular_file_nofollow(&self.wal_path)? else {
+    fn sync_from_wal_locked(&mut self, lock: &StateRootLock) -> Result<(), BudgetError> {
+        let Some(disk_id) = self.root.inspect_regular_file(&self.wal_name)? else {
             if self.last_seq > 0 {
                 return Err(BudgetError::WalCorrupted {
                     seq: self.last_seq,
@@ -798,12 +914,13 @@ impl BudgetPoolManager {
             self.synced_identity = None;
             return Ok(());
         };
-        let disk_id = FileIdentity::from_metadata(&meta);
         if self.synced_identity == Some(disk_id) && disk_id.len > 0 {
             return Ok(());
         }
-        let mut fresh = Self::empty_for_path(self.wal_path.clone());
+        let cloned_root = self.root.try_clone()?;
+        let mut fresh = Self::empty_in_root(cloned_root, self.wal_name.clone(), self.wal_id.clone());
         fresh.recover_from_wal_locked(lock)?;
+        self.wal_id = fresh.wal_id;
         self.pools = fresh.pools;
         self.active_leases = fresh.active_leases;
         self.seen_leases = fresh.seen_leases;
@@ -817,12 +934,18 @@ impl BudgetPoolManager {
 
     fn append_entry_locked(
         &mut self,
-        lock: &ParentDirLock,
+        lock: &StateRootLock,
         params: AppendEntryParams<'_>,
     ) -> Result<BudgetLedgerEntryV1, BudgetError> {
         let seq = self.last_seq + 1;
+        let wal_id = if seq == 1 {
+            Some(self.wal_id.clone())
+        } else {
+            None
+        };
         let mut entry = BudgetLedgerEntryV1 {
             schema_version: SCHEMA_BUDGET_LEDGER_V1.to_string(),
+            wal_id,
             seq,
             pool_id: params.pool_id.to_string(),
             parent_pool_id: params.parent_pool_id,
@@ -843,7 +966,7 @@ impl BudgetPoolManager {
         entry.entry_hash_blake3 = entry.compute_hash_hex();
         let line = to_canonical_json(&entry)?;
 
-        let (mut file, created_new) = open_regular_append_nofollow(&self.wal_path)?;
+        let (mut file, created_new, _) = self.root.open_regular_append(&self.wal_name)?;
         writeln!(file, "{line}")?;
         file.sync_all()?;
         if created_new {
@@ -856,9 +979,8 @@ impl BudgetPoolManager {
         Ok(entry)
     }
 
-    fn recover_from_wal_locked(&mut self, lock: &ParentDirLock) -> Result<(), BudgetError> {
-        let file = open_regular_read_nofollow(&self.wal_path)?;
-        let initial_id = FileIdentity::from_metadata(&file.metadata()?);
+    fn recover_from_wal_locked(&mut self, lock: &StateRootLock) -> Result<(), BudgetError> {
+        let (file, initial_id) = self.root.open_regular_read(&self.wal_name)?;
         let reader = BufReader::new(file);
         let raw_lines: Vec<String> = reader.lines().collect::<Result<Vec<_>, _>>()?;
         let last_non_empty_idx = raw_lines.iter().rposition(|l| !l.trim().is_empty());
@@ -895,6 +1017,26 @@ impl BudgetPoolManager {
                     detail: format!("expected seq {}, got {}", self.last_seq + 1, entry.seq),
                 });
             }
+            if entry.seq == 1 {
+                let wid = entry.wal_id.as_deref().ok_or_else(|| BudgetError::WalCorrupted {
+                    seq: 1,
+                    detail: "missing wal_id metadata on seq 1 WAL record".to_string(),
+                })?;
+                if !is_valid_wal_id(wid) {
+                    return Err(BudgetError::WalCorrupted {
+                        seq: 1,
+                        detail: format!("invalid wal_id '{wid}' on seq 1 WAL record"),
+                    });
+                }
+                self.wal_id = wid.to_string();
+            } else if let Some(ref wid) = entry.wal_id
+                && wid != &self.wal_id
+            {
+                return Err(BudgetError::WalCorrupted {
+                    seq: entry.seq,
+                    detail: format!("mismatched wal_id '{wid}' (expected '{}')", self.wal_id),
+                });
+            }
             if entry.prev_hash_blake3 != self.last_hash {
                 return Err(BudgetError::WalCorrupted {
                     seq: entry.seq,
@@ -909,12 +1051,14 @@ impl BudgetPoolManager {
         }
 
         if truncated_tail {
-            // Atomic CSPRNG-named O_EXCL + O_NOFOLLOW write-rename rewrite + parent dir fsync.
+            // Atomic CSPRNG-named O_EXCL + O_NOFOLLOW write-rename rewrite strictly beneath dir_fd.
             let mut buf = Vec::new();
             for l in &valid_lines {
                 writeln!(buf, "{l}")?;
             }
-            let new_id = atomic_rewrite_regular_file(lock, &self.wal_path, &buf)?;
+            let new_id = self
+                .root
+                .atomic_rewrite_regular_file(lock, &self.wal_name, &buf)?;
             self.synced_identity = Some(new_id);
         } else {
             self.synced_identity = Some(initial_id);
@@ -1169,6 +1313,10 @@ impl BudgetPoolManager {
         }
         Ok(())
     }
+}
+
+fn is_valid_wal_id(s: &str) -> bool {
+    (s.len() == 32 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn is_torn_json_tail(trimmed: &str) -> bool {

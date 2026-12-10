@@ -2,14 +2,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
-use thesmos_contracts::fs_guard::{
-    ParentDirLock, ensure_parent_dir_exists, inspect_regular_file_nofollow,
-    open_regular_append_nofollow, open_regular_read_nofollow,
-};
+use thesmos_contracts::fs_guard::{StateRoot, validate_single_file_name};
 use thesmos_contracts::{
     CanonicalEncoder, CapabilityGrantV1, ZERO_HASH_HEX, hex_to_bytes, to_canonical_json,
 };
@@ -106,10 +103,11 @@ impl GrantUsageEntry {
 }
 
 /// Tracks `CapabilityGrantV1` usage counts to enforce `max_uses` (including single-use grants).
-/// Supports both pure in-memory mode and durable BLAKE3-chained fsynced append-only files.
-#[derive(Debug, Clone)]
+/// Supports both pure in-memory mode and durable BLAKE3-chained fsynced append-only files
+/// pinned to a `StateRoot` directory FD (immune to parent-directory `renameat2` substitution).
+#[derive(Debug)]
 pub struct GrantUsageStore {
-    path: Option<PathBuf>,
+    backing: Option<(StateRoot, String)>,
     usage_counts: BTreeMap<String, u32>,
     last_seq: u64,
     last_hash: String,
@@ -118,31 +116,44 @@ pub struct GrantUsageStore {
 impl GrantUsageStore {
     pub fn in_memory() -> Self {
         Self {
-            path: None,
+            backing: None,
             usage_counts: BTreeMap::new(),
             last_seq: 0,
             last_hash: ZERO_HASH_HEX.to_string(),
         }
     }
 
-    pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self, PolicyError> {
-        let path = path.as_ref().to_path_buf();
-        ensure_parent_dir_exists(&path).map_err(|e| PolicyError::Io(e.to_string()))?;
-        let _lock = ParentDirLock::acquire_exclusive(&path)
+    /// Opens or creates a grant usage log strictly beneath a pinned `StateRoot` directory FD.
+    pub fn open_in_root(root: StateRoot, file_name: impl Into<String>) -> Result<Self, PolicyError> {
+        let file_name = file_name.into();
+        validate_single_file_name(&file_name).map_err(|e| PolicyError::Io(e.to_string()))?;
+        let _lock = root
+            .lock_exclusive()
             .map_err(|e| PolicyError::Io(e.to_string()))?;
         let mut store = Self {
-            path: Some(path.clone()),
+            backing: Some((root, file_name)),
             usage_counts: BTreeMap::new(),
             last_seq: 0,
             last_hash: ZERO_HASH_HEX.to_string(),
         };
-        if inspect_regular_file_nofollow(&path)
-            .map_err(|e| PolicyError::Io(e.to_string()))?
-            .is_some()
+        if let Some((ref r, ref name)) = store.backing
+            && r.inspect_regular_file(name)
+                .map_err(|e| PolicyError::Io(e.to_string()))?
+                .is_some()
         {
-            store.replay_file(&path)?;
+            let mut replayed = Self::in_memory();
+            replayed.replay_in_root(r, name)?;
+            store.usage_counts = replayed.usage_counts;
+            store.last_seq = replayed.last_seq;
+            store.last_hash = replayed.last_hash;
         }
         Ok(store)
+    }
+
+    pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self, PolicyError> {
+        let (root, file_name) = StateRoot::open_for_state_path(path, true)
+            .map_err(|e| PolicyError::Io(e.to_string()))?;
+        Self::open_in_root(root, file_name)
     }
 
     pub fn used_count(&self, grant_id: &str) -> u32 {
@@ -160,20 +171,17 @@ impl GrantUsageStore {
         grant: &CapabilityGrantV1,
         now_unix: u64,
     ) -> Result<u32, PolicyError> {
-        let lock = if let Some(ref path) = self.path {
-            let lock = ParentDirLock::acquire_exclusive(path)
+        let lock = if let Some((ref root, ref file_name)) = self.backing {
+            let lock = root
+                .lock_exclusive()
                 .map_err(|e| PolicyError::Io(e.to_string()))?;
-            let mut fresh = Self {
-                path: Some(path.clone()),
-                usage_counts: BTreeMap::new(),
-                last_seq: 0,
-                last_hash: ZERO_HASH_HEX.to_string(),
-            };
-            if inspect_regular_file_nofollow(path)
+            let mut fresh = Self::in_memory();
+            if root
+                .inspect_regular_file(file_name)
                 .map_err(|e| PolicyError::Io(e.to_string()))?
                 .is_some()
             {
-                fresh.replay_file(path)?;
+                fresh.replay_in_root(root, file_name)?;
             }
             self.usage_counts = fresh.usage_counts;
             self.last_seq = fresh.last_seq;
@@ -206,9 +214,10 @@ impl GrantUsageStore {
         };
         entry.entry_hash_blake3 = entry.compute_hash_hex();
 
-        if let Some(ref path) = self.path {
+        if let Some((ref root, ref file_name)) = self.backing {
             let line = to_canonical_json(&entry)?;
-            let (mut file, created_new) = open_regular_append_nofollow(path)
+            let (mut file, created_new, _) = root
+                .open_regular_append(file_name)
                 .map_err(|e| PolicyError::Io(e.to_string()))?;
             writeln!(file, "{line}").map_err(|e| PolicyError::Io(e.to_string()))?;
             file.sync_all().map_err(|e| PolicyError::Io(e.to_string()))?;
@@ -225,9 +234,10 @@ impl GrantUsageStore {
         Ok(grant.max_uses.saturating_sub(next_used))
     }
 
-    fn replay_file(&mut self, path: &Path) -> Result<(), PolicyError> {
-        let file =
-            open_regular_read_nofollow(path).map_err(|e| PolicyError::Io(e.to_string()))?;
+    fn replay_in_root(&mut self, root: &StateRoot, file_name: &str) -> Result<(), PolicyError> {
+        let (file, _) = root
+            .open_regular_read(file_name)
+            .map_err(|e| PolicyError::Io(e.to_string()))?;
         let reader = BufReader::new(file);
         for line in reader.lines() {
             let line = line.map_err(|e| PolicyError::Io(e.to_string()))?;

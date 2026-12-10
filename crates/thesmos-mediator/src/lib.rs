@@ -9,7 +9,7 @@ pub use capabilities::{OsCapabilityProfile, detect_os_capabilities};
 pub use error::MediatorError;
 pub use exec::{
     MediatedExecResult, MediatedExecSpec, execute_persistent_daemon, execute_single_shot,
-    execute_single_shot_with_grants,
+    execute_single_shot_with_grants, execute_single_shot_with_pinned_state,
 };
 pub use ipc::{
     MAX_IPC_FRAME_BYTES, MediatorRpcRequest, MediatorRpcResponse, SessionMediator, call_mediator,
@@ -140,7 +140,15 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("time")
             .as_nanos();
-        let ledger_path = std::env::temp_dir().join(format!("thesmos-exec-{nanos}.jsonl"));
+        let ledger_dir = std::env::temp_dir().join(format!("thesmos-exec-{nanos}"));
+        std::fs::create_dir_all(&ledger_dir).expect("mkdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ledger_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+        let ledger_path = ledger_dir.join("ledger.jsonl");
         let ir = PolicyIr::compile(test_bundle()).expect("compile");
 
         // Permitted command runs under Linux Landlock + seccomp and records ToolExec event
@@ -172,7 +180,7 @@ mod tests {
         assert!(report.valid);
         assert_eq!(report.event_count, 2);
 
-        let _ = std::fs::remove_file(&ledger_path);
+        let _ = std::fs::remove_dir_all(&ledger_dir);
     }
 
     #[test]
@@ -235,6 +243,12 @@ mod tests {
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("thesmos-b3-{nanos}"));
         std::fs::create_dir_all(&dir).expect("mkdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
         let wal = dir.join("budget.wal");
 
         {
@@ -380,5 +394,179 @@ mod tests {
             matches!(srv_res, Err(MediatorError::UntrustedPeer { .. })),
             "expected UntrustedPeer for mismatched UID, got {srv_res:?}"
         );
+    }
+
+    #[cfg(unix)]
+    fn build_r3_mediator_fixture(
+        state_root: &thesmos_contracts::StateRoot,
+        echo_path: &str,
+    ) -> (SessionMediator, thesmos_contracts::CapabilityGrantV1) {
+        use ed25519_dalek::{Signer, SigningKey};
+        use thesmos_budget::{BudgetPoolManager, PoolConfig};
+        use thesmos_contracts::{CapabilityGrantV1, SCHEMA_CAPABILITY_GRANT_V1, bytes_to_hex};
+
+        let mut mgr = BudgetPoolManager::open_in_root(
+            state_root.try_clone().expect("clone root"),
+            "budget.wal",
+        )
+        .expect("open budget");
+        mgr.create_pool(
+            PoolConfig {
+                pool_id: "worker".to_string(),
+                parent_pool_id: None,
+                cap_microusd: 100,
+                cap_calls: 1,
+                cap_tokens: 100,
+                can_report_cost: true,
+                initial_trust_tier: TrustTier::L1StageGated,
+                outward_or_money_or_zone_c: false,
+                p0: 0.01,
+                alpha: 0.01,
+            },
+            100,
+        )
+        .expect("create pool");
+
+        let key = SigningKey::from_bytes(&[55u8; 32]);
+        let pk_hex = bytes_to_hex(&key.verifying_key().to_bytes());
+        let echo_parent = std::path::Path::new(echo_path)
+            .parent()
+            .expect("echo parent")
+            .to_string_lossy()
+            .into_owned();
+        let mut bundle = test_bundle();
+        bundle.rules.push(PolicyRuleV1 {
+            id: "allow-read-grant".to_string(),
+            effect: RuleEffect::Permit,
+            event: "PreToolUse".to_string(),
+            principal_pattern: "agent:*".to_string(),
+            action_pattern: "fs.read".to_string(),
+            resource_pattern: "/probe/*".to_string(),
+            min_trust_tier: TrustTier::L0Shadow,
+            max_sensitivity: SensitivityZone::ZoneB,
+            require_grant: true,
+            invariant_ids: vec!["S3".to_string()],
+            runtimes: vec!["claude".to_string()],
+            summary: "Grant-gated read".to_string(),
+        });
+        bundle.trusted_grant_issuers.insert(pk_hex.clone());
+        let ir = PolicyIr::compile(bundle).expect("compile");
+
+        let mediator = SessionMediator::new(ir)
+            .with_pinned_state_root(
+                state_root.try_clone().expect("clone root"),
+                "grants.jsonl",
+                Some("budget.wal"),
+                Some("ledger.atif"),
+            )
+            .expect("pin mediator state root");
+
+        let mut grant = CapabilityGrantV1 {
+            schema_version: SCHEMA_CAPABILITY_GRANT_V1.to_string(),
+            grant_id: "med-r3-once".to_string(),
+            parent_grant_id: None,
+            issuer: "human".to_string(),
+            subject: "agent:worker".to_string(),
+            allowed_actions: vec!["fs.read".to_string()],
+            allowed_path_prefixes: vec!["/probe".to_string(), echo_parent],
+            max_sensitivity: SensitivityZone::ZoneB,
+            max_trust_tier: TrustTier::L2FinalGate,
+            outward_allowed: false,
+            money_allowed: false,
+            max_uses: 1,
+            expires_at_unix: 2_500_000_000,
+            signature_hex: None,
+            issuer_pubkey_hex: Some(pk_hex),
+        };
+        grant.signature_hex = Some(bytes_to_hex(&key.sign(&grant.signing_bytes()).to_bytes()));
+        (mediator, grant)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devin_r3_1_live_mediator_pinned_state_root_blocks_parent_dir_swap() {
+        use std::os::unix::fs::PermissionsExt;
+        use thesmos_contracts::StateRoot;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("thesmos-med-r3-{nanos}"));
+        let state = base.join("state");
+        let shadow = base.join("shadow");
+        let swap_tmp = base.join("swap-tmp");
+        std::fs::create_dir(&base).expect("mkdir base");
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let state_root = StateRoot::create_private(&state).expect("create state root");
+        let _shadow_root = StateRoot::create_private(&shadow).expect("create shadow root");
+
+        let echo_path = canonical_echo();
+        let (mediator, grant) = build_r3_mediator_fixture(&state_root, &echo_path);
+        std::fs::copy(state.join("budget.wal"), shadow.join("budget.wal")).expect("copy stale");
+
+        let eval_req = |id: &str| MediatorRpcRequest::EvaluatePolicy {
+            request: Box::new(ActionRequest {
+                request_id: id.to_string(),
+                event: "PreToolUse".to_string(),
+                principal: "agent:worker".to_string(),
+                action: "fs.read".to_string(),
+                resource: "/probe/secret".to_string(),
+                trust_tier: TrustTier::L1StageGated,
+                sensitivity: SensitivityZone::ZoneA,
+                symlink_escape_marker: false,
+                grant: Some(grant.clone()),
+                now_unix: 0,
+            }),
+            stage: None,
+            hook_effects: vec![],
+        };
+        let exec_req = |arg: &str| MediatorRpcRequest::ExecuteCommand {
+            principal: "agent:worker".to_string(),
+            trust_tier: TrustTier::L1StageGated,
+            sensitivity: SensitivityZone::ZoneA,
+            command: vec![echo_path.clone(), arg.to_string()],
+            timeout_ms: Some(5_000),
+            budget_pool_id: Some("worker".to_string()),
+            est_microusd: 1,
+            est_tokens: 1,
+        };
+
+        let assert_decision = |resp: MediatorRpcResponse, expected: DecisionOutcome| {
+            match resp {
+                MediatorRpcResponse::Decision { receipt } => assert_eq!(receipt.decision, expected),
+                other => panic!("unexpected decision response: {other:?}"),
+            }
+        };
+        let assert_exec = |resp: MediatorRpcResponse, expected_allowed: bool, expected_seq: u64| {
+            match resp {
+                MediatorRpcResponse::ExecResult { result } => {
+                    assert_eq!(result.allowed, expected_allowed);
+                    assert_eq!(
+                        result.attestation_event.as_ref().map(|e| e.seq),
+                        Some(expected_seq)
+                    );
+                }
+                other => panic!("unexpected exec response: {other:?}"),
+            }
+        };
+
+        assert_decision(mediator.handle_request(eval_req("g1")), DecisionOutcome::Allow);
+        assert_exec(mediator.handle_request(exec_req("first")), true, 1);
+
+        // Swap `state` and `shadow` while mediator is live!
+        std::fs::rename(&state, &swap_tmp).expect("mv state");
+        std::fs::rename(&shadow, &state).expect("mv shadow");
+        std::fs::rename(&swap_tmp, &shadow).expect("mv old state");
+
+        assert_decision(mediator.handle_request(eval_req("g2")), DecisionOutcome::Deny);
+        assert_exec(mediator.handle_request(exec_req("second")), false, 2);
+
+        assert!(!state.join("grants.jsonl").exists());
+        assert!(!state.join("ledger.atif").exists());
+        let report = verify_ledger_file(shadow.join("ledger.atif"), None).expect("verify ledger");
+        assert_eq!(report.event_count, 2);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

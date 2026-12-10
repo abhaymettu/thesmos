@@ -544,6 +544,8 @@ pub struct BudgetPoolInitConfigV1 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BudgetLedgerEntryV1 {
     pub schema_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_id: Option<String>,
     pub seq: u64,
     pub pool_id: String,
     #[serde(default)]
@@ -595,6 +597,13 @@ impl BudgetLedgerEntryV1 {
     pub fn compute_hash_hex(&self) -> String {
         let mut enc = CanonicalEncoder::new(b"thesmos.budget_ledger.v1");
         enc.write_str(&self.schema_version);
+        match &self.wal_id {
+            Some(wid) => {
+                enc.write_bool(true);
+                enc.write_str(wid);
+            }
+            None => enc.write_bool(false),
+        }
         enc.write_u64(self.seq);
         enc.write_str(&self.pool_id);
         match &self.parent_pool_id {

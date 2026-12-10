@@ -2,13 +2,10 @@
 
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use thesmos_contracts::fs_guard::{
-    FileIdentity, ParentDirLock, ensure_parent_dir_exists, inspect_regular_file_nofollow,
-    open_regular_append_nofollow, open_regular_read_nofollow,
-};
+use thesmos_contracts::fs_guard::{FileIdentity, StateRoot, StateRootLock, validate_single_file_name};
 use thesmos_contracts::{
     AttestationEventV1, AttestationKindV1, SCHEMA_ATTESTATION_EVENT_V1, ZERO_HASH_HEX,
     to_canonical_json,
@@ -30,10 +27,11 @@ pub struct LedgerVerificationReport {
     pub head_event_hash_blake3: String,
 }
 
-/// Append-only hash-chained + RFC 9162 BLAKE3 Merkle attestation ledger.
+/// Append-only hash-chained + RFC 9162 BLAKE3 Merkle attestation ledger pinned to a `StateRoot` FD.
 #[derive(Debug)]
 pub struct AttestationLedger {
-    path: PathBuf,
+    root: StateRoot,
+    file_name: String,
     events: Vec<AttestationEventV1>,
     leaf_hashes: Vec<[u8; 32]>,
     trusted_witnesses: Option<BTreeSet<String>>,
@@ -49,18 +47,36 @@ impl AttestationLedger {
         path: impl AsRef<Path>,
         trusted_witnesses: Option<&BTreeSet<String>>,
     ) -> Result<Self, AttestError> {
-        let path = path.as_ref().to_path_buf();
-        ensure_parent_dir_exists(&path)?;
-        let _lock = ParentDirLock::acquire_exclusive(&path)?;
+        let (root, file_name) = StateRoot::open_for_state_path(path, true)?;
+        Self::open_in_root_with_trusted_witnesses(root, file_name, trusted_witnesses)
+    }
+
+    /// Opens or creates an attestation ledger strictly beneath a pinned `StateRoot` FD.
+    pub fn open_in_root(
+        root: StateRoot,
+        file_name: impl Into<String>,
+    ) -> Result<Self, AttestError> {
+        Self::open_in_root_with_trusted_witnesses(root, file_name, None)
+    }
+
+    pub fn open_in_root_with_trusted_witnesses(
+        root: StateRoot,
+        file_name: impl Into<String>,
+        trusted_witnesses: Option<&BTreeSet<String>>,
+    ) -> Result<Self, AttestError> {
+        let file_name = file_name.into();
+        validate_single_file_name(&file_name)?;
+        let _lock = root.lock_exclusive()?;
         let mut ledger = Self {
-            path: path.clone(),
+            root,
+            file_name,
             events: Vec::new(),
             leaf_hashes: Vec::new(),
             trusted_witnesses: trusted_witnesses.cloned(),
             synced_identity: None,
         };
-        if inspect_regular_file_nofollow(&path)?.is_some() {
-            let (loaded, id) = read_events_from_file(&path)?;
+        if ledger.root.inspect_regular_file(&ledger.file_name)?.is_some() {
+            let (loaded, id) = read_events_from_root(&ledger.root, &ledger.file_name)?;
             verify_event_chain(&loaded, trusted_witnesses)?;
             for ev in &loaded {
                 ledger.leaf_hashes.push(event_merkle_leaf(ev));
@@ -80,7 +96,7 @@ impl AttestationLedger {
         items_checked: u64,
         timestamp_unix: u64,
     ) -> Result<AttestationEventV1, AttestError> {
-        let lock = ParentDirLock::acquire_exclusive(&self.path)?;
+        let lock = self.root.lock_exclusive()?;
         self.sync_from_disk_locked()?;
         if matches!(
             event_kind,
@@ -113,7 +129,7 @@ impl AttestationLedger {
         timestamp_unix: u64,
         witnesses: (&WitnessKeypair, &WitnessKeypair),
     ) -> Result<AttestationEventV1, AttestError> {
-        let lock = ParentDirLock::acquire_exclusive(&self.path)?;
+        let lock = self.root.lock_exclusive()?;
         self.sync_from_disk_locked()?;
         let mut event = self.build_unsigned_event(
             event_kind,
@@ -132,7 +148,7 @@ impl AttestationLedger {
     }
 
     fn sync_from_disk_locked(&mut self) -> Result<(), AttestError> {
-        let Some(meta) = inspect_regular_file_nofollow(&self.path)? else {
+        let Some(disk_id) = self.root.inspect_regular_file(&self.file_name)? else {
             if !self.events.is_empty() {
                 return Err(AttestError::LedgerTampered {
                     seq: self.events.len() as u64,
@@ -142,11 +158,10 @@ impl AttestationLedger {
             self.synced_identity = None;
             return Ok(());
         };
-        let disk_id = FileIdentity::from_metadata(&meta);
         if self.synced_identity == Some(disk_id) && disk_id.len > 0 {
             return Ok(());
         }
-        let (loaded, id) = read_events_from_file(&self.path)?;
+        let (loaded, id) = read_events_from_root(&self.root, &self.file_name)?;
         if self.trusted_witnesses.is_some() {
             verify_event_chain(&loaded, self.trusted_witnesses.as_ref())?;
         } else {
@@ -201,11 +216,11 @@ impl AttestationLedger {
 
     fn persist_event_locked(
         &mut self,
-        lock: &ParentDirLock,
+        lock: &StateRootLock,
         event: AttestationEventV1,
     ) -> Result<(), AttestError> {
         let line = to_canonical_json(&event)?;
-        let (mut file, created_new) = open_regular_append_nofollow(&self.path)?;
+        let (mut file, created_new, _) = self.root.open_regular_append(&self.file_name)?;
         writeln!(file, "{line}")?;
         file.sync_all()?;
         if created_new {
@@ -223,9 +238,19 @@ pub fn verify_ledger_file(
     path: impl AsRef<Path>,
     trusted_witnesses: Option<&BTreeSet<String>>,
 ) -> Result<LedgerVerificationReport, AttestError> {
-    let path = path.as_ref();
-    let _shared_lock = ParentDirLock::acquire_shared(path)?;
-    let (events, _) = read_events_from_file(path)?;
+    let (root, file_name) = StateRoot::open_for_state_path(path, false)?;
+    verify_ledger_in_root(&root, &file_name, trusted_witnesses)
+}
+
+/// Verifies an attestation ledger strictly beneath a pinned `StateRoot` FD fail-closed.
+pub fn verify_ledger_in_root(
+    root: &StateRoot,
+    file_name: &str,
+    trusted_witnesses: Option<&BTreeSet<String>>,
+) -> Result<LedgerVerificationReport, AttestError> {
+    validate_single_file_name(file_name)?;
+    let _shared_lock = root.lock_shared()?;
+    let (events, _) = read_events_from_root(root, file_name)?;
     verify_event_chain(&events, trusted_witnesses)
 }
 
@@ -310,11 +335,11 @@ pub fn verify_event_chain(
     })
 }
 
-fn read_events_from_file(
-    path: &Path,
+fn read_events_from_root(
+    root: &StateRoot,
+    file_name: &str,
 ) -> Result<(Vec<AttestationEventV1>, FileIdentity), AttestError> {
-    let file = open_regular_read_nofollow(path)?;
-    let id = FileIdentity::from_metadata(&file.metadata()?);
+    let (file, id) = root.open_regular_read(file_name)?;
     let reader = BufReader::new(file);
     let mut events = Vec::new();
     for line in reader.lines() {

@@ -48,6 +48,11 @@ impl TempDirGuard {
         let path = std::env::temp_dir().join(format!("thesmos-redteam-{tag}-{pid}-{n}"));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        }
         Self { path }
     }
 

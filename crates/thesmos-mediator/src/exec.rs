@@ -106,8 +106,32 @@ pub fn execute_single_shot_with_grants(
     ledger_path: Option<&Path>,
     grant_store: Option<&mut GrantUsageStore>,
 ) -> Result<MediatedExecResult, MediatorError> {
+    let mut owned_ledger = match ledger_path {
+        Some(path) => Some(AttestationLedger::open_or_create(path)?),
+        None => None,
+    };
+    let (result, _daemon) = execute_mediated_internal(
+        policy,
+        spec,
+        owned_ledger.as_mut(),
+        grant_store,
+        None,
+        false,
+    )?;
+    Ok(result)
+}
+
+/// Executes a single-shot mediated command using already-pinned `StateRoot`-backed stores,
+/// avoiding any pathname re-resolution inside a live `SessionMediator`.
+pub fn execute_single_shot_with_pinned_state(
+    policy: &PolicyIr,
+    spec: &MediatedExecSpec,
+    ledger: Option<&mut AttestationLedger>,
+    grant_store: Option<&mut GrantUsageStore>,
+    budget_mgr: Option<&mut BudgetPoolManager>,
+) -> Result<MediatedExecResult, MediatorError> {
     let (result, _daemon) =
-        execute_mediated_internal(policy, spec, ledger_path, grant_store, false)?;
+        execute_mediated_internal(policy, spec, ledger, grant_store, budget_mgr, false)?;
     Ok(result)
 }
 
@@ -118,7 +142,18 @@ pub fn execute_persistent_daemon(
     ledger_path: Option<&Path>,
     grant_store: Option<&mut GrantUsageStore>,
 ) -> Result<(MediatedExecResult, Option<DaemonHandle>), MediatorError> {
-    execute_mediated_internal(policy, spec, ledger_path, grant_store, true)
+    let mut owned_ledger = match ledger_path {
+        Some(path) => Some(AttestationLedger::open_or_create(path)?),
+        None => None,
+    };
+    execute_mediated_internal(
+        policy,
+        spec,
+        owned_ledger.as_mut(),
+        grant_store,
+        None,
+        true,
+    )
 }
 
 fn denied_result(
@@ -147,33 +182,52 @@ fn denied_result(
     }
 }
 
-struct BudgetReservation {
-    manager: Option<BudgetPoolManager>,
+enum BudgetMgrHandle<'a> {
+    Owned(Box<BudgetPoolManager>),
+    Pinned(&'a mut BudgetPoolManager),
+}
+
+impl BudgetMgrHandle<'_> {
+    fn as_mut(&mut self) -> &mut BudgetPoolManager {
+        match self {
+            Self::Owned(m) => m.as_mut(),
+            Self::Pinned(m) => m,
+        }
+    }
+}
+
+struct BudgetReservation<'a> {
+    manager: Option<BudgetMgrHandle<'a>>,
     lease: Option<ActiveLease>,
     effective_tier: TrustTier,
 }
 
-fn open_budget_reservation(
+fn open_budget_reservation<'a>(
     spec: &MediatedExecSpec,
+    pinned_budget: Option<&'a mut BudgetPoolManager>,
     request_id: &str,
     now_unix: u64,
-) -> Result<BudgetReservation, MediatorError> {
-    let (wal_path, pool_id) = match (&spec.budget_wal, &spec.budget_pool_id) {
-        (None, None) => {
+) -> Result<BudgetReservation<'a>, MediatorError> {
+    let (mut handle, pool_id) = match (pinned_budget, &spec.budget_wal, &spec.budget_pool_id) {
+        (Some(mgr), _, Some(pool_id)) => (BudgetMgrHandle::Pinned(mgr), pool_id),
+        (None, Some(wal_path), Some(pool_id)) => (
+            BudgetMgrHandle::Owned(Box::new(BudgetPoolManager::open_or_create(wal_path)?)),
+            pool_id,
+        ),
+        (_, None, None) => {
             return Ok(BudgetReservation {
                 manager: None,
                 lease: None,
                 effective_tier: spec.trust_tier,
             });
         }
-        (Some(w), Some(p)) => (w, p),
         _ => {
             return Err(MediatorError::Budget(BudgetError::InvalidParameter(
-                "both budget_wal and budget_pool_id must be configured together".to_string(),
+                "both budget_wal (or pinned budget manager) and budget_pool_id must be configured together".to_string(),
             )));
         }
     };
-    let mut mgr = BudgetPoolManager::open_or_create(wal_path)?;
+    let mgr = handle.as_mut();
     let effective_tier = mgr
         .pool(pool_id)
         .map(|p| p.martingale.trust_tier().min(spec.trust_tier))
@@ -198,24 +252,25 @@ fn open_budget_reservation(
         now_unix,
     )?;
     Ok(BudgetReservation {
-        manager: Some(mgr),
+        manager: Some(handle),
         lease: Some(lease),
         effective_tier,
     })
 }
 
 fn settle_budget_outcome(
-    mgr_opt: &mut Option<BudgetPoolManager>,
+    mgr_opt: &mut Option<BudgetMgrHandle<'_>>,
     lease_opt: Option<ActiveLease>,
     spec: &MediatedExecSpec,
     violation: bool,
     now_unix: u64,
 ) -> Result<(Option<u64>, Option<TrustTier>), MediatorError> {
-    let (Some(mgr), Some(lease), Some(pool_id)) =
+    let (Some(handle), Some(lease), Some(pool_id)) =
         (mgr_opt.as_mut(), lease_opt, spec.budget_pool_id.as_deref())
     else {
         return Ok((None, None));
     };
+    let mgr = handle.as_mut();
     // Without an independent mediator meter, settle against the reserved conservative upper bound.
     mgr.settle(
         &lease.lease_id,
@@ -232,8 +287,9 @@ fn settle_budget_outcome(
 fn execute_mediated_internal(
     policy: &PolicyIr,
     spec: &MediatedExecSpec,
-    ledger_path: Option<&Path>,
+    mut ledger: Option<&mut AttestationLedger>,
     grant_store: Option<&mut GrantUsageStore>,
+    pinned_budget: Option<&mut BudgetPoolManager>,
     allow_daemon_handle: bool,
 ) -> Result<(MediatedExecResult, Option<DaemonHandle>), MediatorError> {
     if spec.command.is_empty() {
@@ -255,7 +311,7 @@ fn execute_mediated_internal(
         Ok(path) => path,
         Err(reason) => {
             let receipt = build_denied_receipt(policy, &request_id, spec, program, &reason, now_unix);
-            let attest_ev = append_ledger_decision(ledger_path, &receipt, now_unix)?;
+            let attest_ev = append_ledger_decision(ledger.as_deref_mut(), &receipt, now_unix)?;
             return Ok((denied_result(None, receipt, attest_ev, caps), None));
         }
     };
@@ -264,7 +320,7 @@ fn execute_mediated_internal(
         manager: mut budget_mgr,
         lease: budget_lease,
         effective_tier,
-    } = match open_budget_reservation(spec, &request_id, now_unix) {
+    } = match open_budget_reservation(spec, pinned_budget, &request_id, now_unix) {
             Ok(v) => v,
             Err(err) => {
                 let reason = format!("budget gate denied execution: {err}");
@@ -277,7 +333,8 @@ fn execute_mediated_internal(
                     &reason,
                     now_unix,
                 );
-                let attest_ev = append_ledger_decision(ledger_path, &receipt, now_unix)?;
+                let attest_ev =
+                    append_ledger_decision(ledger.as_deref_mut(), &receipt, now_unix)?;
                 return Ok((
                     denied_result(Some(canonical_str), receipt, attest_ev, caps),
                     None,
@@ -313,10 +370,10 @@ fn execute_mediated_internal(
     );
 
     if receipt.decision != DecisionOutcome::Allow {
-        if let (Some(mgr), Some(lease)) = (budget_mgr.as_mut(), budget_lease) {
-            let _ = mgr.release(&lease.lease_id, lease.lease_epoch, now_unix);
+        if let (Some(handle), Some(lease)) = (budget_mgr.as_mut(), budget_lease) {
+            let _ = handle.as_mut().release(&lease.lease_id, lease.lease_epoch, now_unix);
         }
-        let attest_ev = append_ledger_decision(ledger_path, &receipt, now_unix)?;
+        let attest_ev = append_ledger_decision(ledger.as_deref_mut(), &receipt, now_unix)?;
         return Ok((
             denied_result(Some(canonical_str), receipt, attest_ev, caps),
             None,
@@ -330,8 +387,8 @@ fn execute_mediated_internal(
 
     if let ProcessLifecycle::PersistentDaemon { ready_timeout_ms } = spec.lifecycle {
         if !allow_daemon_handle {
-            if let (Some(mgr), Some(lease)) = (budget_mgr.as_mut(), budget_lease) {
-                let _ = mgr.release(&lease.lease_id, lease.lease_epoch, now_unix);
+            if let (Some(handle), Some(lease)) = (budget_mgr.as_mut(), budget_lease) {
+                let _ = handle.as_mut().release(&lease.lease_id, lease.lease_epoch, now_unix);
             }
             return Err(MediatorError::Sandbox(
                 thesmos_sandbox::SandboxError::UnsupportedPlatform(
@@ -350,7 +407,8 @@ fn execute_mediated_internal(
             settle_budget_outcome(&mut budget_mgr, budget_lease, spec, false, now_unix)?;
         let pid = handle.pid();
         let output_digest = blake3_hex(format!("daemon:{pid}:{canonical_str}").as_bytes());
-        let attest_ev = append_ledger_tool_exec(ledger_path, &receipt, &output_digest, now_unix)?;
+        let attest_ev =
+            append_ledger_tool_exec(ledger.as_deref_mut(), &receipt, &output_digest, now_unix)?;
         return Ok((
             MediatedExecResult {
                 mode: "h2_persistent_daemon".to_string(),
@@ -398,7 +456,7 @@ fn execute_mediated_internal(
         &receipt.receipt_digest_blake3,
     );
 
-    let attest_ev = append_ledger_tool_exec(ledger_path, &receipt, &output_digest, now_unix)?;
+    let attest_ev = append_ledger_tool_exec(ledger, &receipt, &output_digest, now_unix)?;
 
     Ok((
         MediatedExecResult {
@@ -529,12 +587,11 @@ fn build_denied_receipt(
 }
 
 fn append_ledger_decision(
-    ledger_path: Option<&Path>,
+    ledger: Option<&mut AttestationLedger>,
     receipt: &DecisionReceiptV1,
     now_unix: u64,
 ) -> Result<Option<AttestationEventV1>, MediatorError> {
-    if let Some(path) = ledger_path {
-        let mut ledger = AttestationLedger::open_or_create(path)?;
+    if let Some(ledger) = ledger {
         Ok(Some(ledger.append_event(
             AttestationKindV1::PolicyDecision,
             receipt.receipt_id.clone(),
@@ -548,13 +605,12 @@ fn append_ledger_decision(
 }
 
 fn append_ledger_tool_exec(
-    ledger_path: Option<&Path>,
+    ledger: Option<&mut AttestationLedger>,
     receipt: &DecisionReceiptV1,
     output_digest: &str,
     now_unix: u64,
 ) -> Result<Option<AttestationEventV1>, MediatorError> {
-    if let Some(path) = ledger_path {
-        let mut ledger = AttestationLedger::open_or_create(path)?;
+    if let Some(ledger) = ledger {
         Ok(Some(ledger.append_event(
             AttestationKindV1::ToolExec,
             receipt.receipt_id.clone(),

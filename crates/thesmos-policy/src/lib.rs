@@ -312,15 +312,21 @@ mod tests {
             grant: None,
             now_unix: 100,
         };
-        // Warm up
+        // Warm up, then take the median of 5 batches of 200 evals (1,000 total) so a single
+        // OS preemption during concurrent storm tests in the same binary does not flake.
         let _ = ir.evaluate(&req);
-        let n = 1000u64;
-        let t0 = std::time::Instant::now();
-        for _ in 0..n {
-            let r = ir.evaluate(&req);
-            assert_eq!(r.decision, DecisionOutcome::Allow);
+        let batch = 200u64;
+        let mut batch_means = [0.0f64; 5];
+        for slot in &mut batch_means {
+            let t0 = std::time::Instant::now();
+            for _ in 0..batch {
+                let r = ir.evaluate(&req);
+                assert_eq!(r.decision, DecisionOutcome::Allow);
+            }
+            *slot = t0.elapsed().as_micros() as f64 / batch as f64;
         }
-        let mean_us = t0.elapsed().as_micros() as f64 / n as f64;
+        batch_means.sort_by(|a, b| a.total_cmp(b));
+        let mean_us = batch_means[2];
         assert!(
             mean_us < 50.0,
             "PolicyIR mean eval latency {mean_us:.2}us exceeded 50us ceiling"
@@ -490,7 +496,15 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("time")
             .as_nanos();
-        let store_path = std::env::temp_dir().join(format!("thesmos-grant-store-{nanos}.jsonl"));
+        let store_dir = std::env::temp_dir().join(format!("thesmos-grant-store-{nanos}"));
+        std::fs::create_dir_all(&store_dir).expect("mkdir store dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+        let store_path = store_dir.join("usage.jsonl");
         {
             let mut file_store = GrantUsageStore::open_or_create(&store_path).expect("open store");
             let r1 = ir.evaluate_with_grants(&req_valid, None, Some(&mut file_store));
@@ -511,7 +525,7 @@ mod tests {
             GrantUsageStore::open_or_create(&store_path),
             Err(PolicyError::GrantStoreCorrupted { .. })
         ));
-        let _ = std::fs::remove_file(&store_path);
+        let _ = std::fs::remove_dir_all(&store_dir);
     }
 
     fn median_glob_mismatch_us(pat: &[u8], text: &[u8]) -> u128 {
@@ -786,6 +800,12 @@ mod tests {
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("thesmos-grant-race-{nanos}"));
         std::fs::create_dir_all(&dir).expect("mkdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
         let store_path = dir.join("usage.jsonl");
 
         let mut single_grant = CapabilityGrantV1 {
@@ -878,6 +898,11 @@ mod tests {
             .as_nanos();
         let dir = std::env::temp_dir().join(format!("thesmos-policy-r2-n1-{nanos}"));
         std::fs::create_dir_all(&dir).expect("mkdir");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
         let store_path = dir.join("usage.jsonl");
         let lock_path = dir.join("usage.jsonl.lock");
         let flip_tmp = dir.join("usage.jsonl.lock.flip-tmp");
@@ -1005,6 +1030,76 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devin_r3_1_and_r3_4_grant_store_pinned_root_and_hardlink_rejected() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::os::unix::fs::PermissionsExt;
+        use thesmos_contracts::{SCHEMA_CAPABILITY_GRANT_V1, bytes_to_hex};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("thesmos-policy-r3-{nanos}"));
+        let state = base.join("state");
+        let shadow = base.join("shadow");
+        let swap_tmp = base.join("swap-tmp");
+        std::fs::create_dir(&base).expect("mkdir base");
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        std::fs::create_dir(&state).expect("mkdir state");
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        std::fs::create_dir(&shadow).expect("mkdir shadow");
+        std::fs::set_permissions(&shadow, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+
+        let key = SigningKey::from_bytes(&[77u8; 32]);
+        let pk_hex = bytes_to_hex(&key.verifying_key().to_bytes());
+        let mut grant = CapabilityGrantV1 {
+            schema_version: SCHEMA_CAPABILITY_GRANT_V1.to_string(),
+            grant_id: "r3-single-use".to_string(),
+            parent_grant_id: None,
+            issuer: "human".to_string(),
+            subject: "agent:builder".to_string(),
+            allowed_actions: vec!["fs.read".to_string()],
+            allowed_path_prefixes: vec!["/probe".to_string()],
+            max_sensitivity: SensitivityZone::ZoneB,
+            max_trust_tier: TrustTier::L2FinalGate,
+            outward_allowed: false,
+            money_allowed: false,
+            max_uses: 1,
+            expires_at_unix: 2_500_000_000,
+            signature_hex: None,
+            issuer_pubkey_hex: Some(pk_hex),
+        };
+        grant.signature_hex = Some(bytes_to_hex(&key.sign(&grant.signing_bytes()).to_bytes()));
+
+        // R3-1: Live GrantUsageStore stays pinned to its StateRoot across parent-dir swap.
+        let mut store =
+            GrantUsageStore::open_or_create(state.join("usage.jsonl")).expect("open store");
+        assert_eq!(store.check_and_consume(&grant, 100).expect("first use"), 0);
+        std::fs::rename(&state, &swap_tmp).expect("mv state");
+        std::fs::rename(&shadow, &state).expect("mv shadow");
+        std::fs::rename(&swap_tmp, &shadow).expect("mv old state");
+        let second = store.check_and_consume(&grant, 101);
+        assert!(
+            matches!(second, Err(PolicyError::GrantExhausted { .. })),
+            "R3-1: swapped parent dir MUST NOT allow double use of max_uses=1 grant (got {second:?})"
+        );
+        assert!(!state.join("usage.jsonl").exists());
+
+        // R3-4: Hardlinked grant store (st_nlink == 2) MUST fail closed without mutating victim.
+        let victim = shadow.join("victim-usage.jsonl");
+        std::fs::hard_link(shadow.join("usage.jsonl"), &victim).expect("hardlink");
+        let before = std::fs::read(&victim).expect("read before");
+        assert!(GrantUsageStore::open_or_create(shadow.join("usage.jsonl")).is_err());
+        let mut g2 = grant.clone();
+        g2.grant_id = "r3-hl-probe".to_string();
+        assert!(store.check_and_consume(&g2, 102).is_err());
+        assert_eq!(std::fs::read(&victim).expect("read after"), before);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     proptest! {
