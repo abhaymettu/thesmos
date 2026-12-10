@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
 use crate::canonical::{CanonicalEncoder, canonical_blake3_hex};
@@ -125,6 +127,8 @@ pub struct PolicyBundleV1 {
     pub p0_null_violation_rate: f64,
     #[serde(default = "default_alpha")]
     pub alpha: f64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub trusted_grant_issuers: BTreeSet<String>,
 }
 
 fn default_p0() -> f64 {
@@ -175,20 +179,33 @@ impl PolicyBundleV1 {
                 actual: self.schema_version.clone(),
             });
         }
+        if self.default_effect != RuleEffect::Forbid {
+            return Err(ContractError::InvalidField(
+                "policy_bundle.v1 requires fail-closed default_effect = forbid".to_string(),
+            ));
+        }
         if self.bundle_id.trim().is_empty() {
             return Err(ContractError::InvalidField(
                 "bundle_id must not be empty".to_string(),
             ));
         }
-        if !(0.0..1.0).contains(&self.p0_null_violation_rate) || self.p0_null_violation_rate == 0.0
+        if !self.p0_null_violation_rate.is_finite()
+            || !(0.0..1.0).contains(&self.p0_null_violation_rate)
+            || self.p0_null_violation_rate == 0.0
+            || !(0.95 / self.p0_null_violation_rate).is_finite()
         {
             return Err(ContractError::InvalidField(
-                "p0_null_violation_rate must be in (0.0, 1.0)".to_string(),
+                "p0_null_violation_rate must be finite in (0.0, 1.0) with finite betting ceiling"
+                    .to_string(),
             ));
         }
-        if !(0.0..1.0).contains(&self.alpha) || self.alpha == 0.0 {
+        if !self.alpha.is_finite()
+            || !(0.0..1.0).contains(&self.alpha)
+            || self.alpha == 0.0
+            || !(1.0 / self.alpha).is_finite()
+        {
             return Err(ContractError::InvalidField(
-                "alpha must be in (0.0, 1.0)".to_string(),
+                "alpha must be finite in (0.0, 1.0) with finite threshold".to_string(),
             ));
         }
         for rule in &self.rules {
@@ -232,6 +249,8 @@ pub struct CapabilityGrantV1 {
     pub expires_at_unix: u64,
     #[serde(default)]
     pub signature_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_pubkey_hex: Option<String>,
 }
 
 impl CapabilityGrantV1 {
@@ -266,10 +285,25 @@ impl CapabilityGrantV1 {
     }
 
     /// Monotonically attenuates a parent grant into a child grant.
-    /// Rejects any attempt to widen actions, path prefixes, sensitivity, trust tier, flags, uses, or expiry.
+    /// Rejects any attempt to widen subject, actions, canonical path prefixes, sensitivity,
+    /// trust tier, flags, uses, expiry, or mismatched parent chain.
     pub fn narrow(&self, child: &Self) -> Result<Self, ContractError> {
         self.validate()?;
         child.validate()?;
+        if self.subject != "*" && child.subject != self.subject {
+            return Err(ContractError::ScopeWideningRejected(format!(
+                "child subject '{}' escapes parent subject '{}'",
+                child.subject, self.subject
+            )));
+        }
+        if let Some(ref existing_parent) = child.parent_grant_id
+            && existing_parent != &self.grant_id
+        {
+            return Err(ContractError::ScopeWideningRejected(format!(
+                "child parent_grant_id '{}' does not match parent '{}'",
+                existing_parent, self.grant_id
+            )));
+        }
         if child.max_sensitivity > self.max_sensitivity {
             return Err(ContractError::ScopeWideningRejected(
                 "child max_sensitivity exceeds parent".to_string(),
@@ -311,20 +345,29 @@ impl CapabilityGrantV1 {
                 )));
             }
         }
-        for prefix in &child.allowed_path_prefixes {
-            let permitted = self.allowed_path_prefixes.iter().any(|parent_p| {
-                prefix == parent_p
-                    || (prefix.starts_with(parent_p)
-                        && (parent_p.ends_with('/')
-                            || prefix.as_bytes().get(parent_p.len()) == Some(&b'/')))
+        let parent_prefixes: Vec<String> = self
+            .allowed_path_prefixes
+            .iter()
+            .map(|p| canonicalize_grant_prefix(p))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut normalized_child_prefixes = Vec::with_capacity(child.allowed_path_prefixes.len());
+        for raw_prefix in &child.allowed_path_prefixes {
+            let prefix = canonicalize_grant_prefix(raw_prefix)?;
+            let permitted = parent_prefixes.iter().any(|parent_p| {
+                parent_p == "/"
+                    || prefix == *parent_p
+                    || (prefix.starts_with(parent_p.as_str())
+                        && prefix.as_bytes().get(parent_p.len()) == Some(&b'/'))
             });
             if !permitted {
                 return Err(ContractError::ScopeWideningRejected(format!(
-                    "child path prefix '{prefix}' escapes parent prefixes"
+                    "child path prefix '{raw_prefix}' escapes parent prefixes"
                 )));
             }
+            normalized_child_prefixes.push(prefix);
         }
         let mut narrowed = child.clone();
+        narrowed.allowed_path_prefixes = normalized_child_prefixes;
         narrowed.parent_grant_id = Some(self.grant_id.clone());
         Ok(narrowed)
     }
@@ -333,7 +376,13 @@ impl CapabilityGrantV1 {
         let mut enc = CanonicalEncoder::new(b"thesmos.capability_grant.sig.v1");
         enc.write_str(&self.schema_version);
         enc.write_str(&self.grant_id);
-        enc.write_str(self.parent_grant_id.as_deref().unwrap_or(""));
+        match &self.parent_grant_id {
+            Some(pid) => {
+                enc.write_bool(true);
+                enc.write_str(pid);
+            }
+            None => enc.write_bool(false),
+        }
         enc.write_str(&self.issuer);
         enc.write_str(&self.subject);
         let mut actions = self.allowed_actions.clone();
@@ -354,7 +403,44 @@ impl CapabilityGrantV1 {
         enc.write_bool(self.money_allowed);
         enc.write_u32(self.max_uses);
         enc.write_u64(self.expires_at_unix);
+        match &self.issuer_pubkey_hex {
+            Some(pk) => {
+                enc.write_bool(true);
+                enc.write_str(pk);
+            }
+            None => enc.write_bool(false),
+        }
         enc.into_bytes()
+    }
+}
+
+fn canonicalize_grant_prefix(raw: &str) -> Result<String, ContractError> {
+    if raw.is_empty() || !raw.starts_with('/') {
+        return Err(ContractError::ScopeWideningRejected(format!(
+            "grant path prefix '{raw}' must be a non-empty absolute POSIX path"
+        )));
+    }
+    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(ContractError::ScopeWideningRejected(
+            "grant path prefix contains forbidden NUL/control bytes".to_string(),
+        ));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." {
+            return Err(ContractError::ScopeWideningRejected(format!(
+                "grant path prefix '{raw}' contains forbidden traversal segment '{seg}'"
+            )));
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(format!("/{}", parts.join("/")))
     }
 }
 
@@ -430,8 +516,29 @@ pub enum BudgetOpV1 {
     Reserve,
     Settle,
     Release,
+    ObserveOutcome,
     DemoteTrust,
     HumanPromoteTrust,
+}
+
+/// Deterministic `VilleMartingale` state snapshot persisted to WAL for crash-safe continuity (C18/C19).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MartingaleSnapshotV1 {
+    pub step: u64,
+    pub base_wealth: f64,
+    pub cp_active_sum: f64,
+    pub cp_residual: f64,
+    pub demotion_count: u64,
+}
+
+/// Immutable security configuration durably recorded on `InitPool` WAL entries (S2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetPoolInitConfigV1 {
+    pub can_report_cost: bool,
+    pub outward_or_money_or_zone_c: bool,
+    pub p0: f64,
+    pub alpha: f64,
+    pub max_allowed_tier: TrustTier,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -451,6 +558,10 @@ pub struct BudgetLedgerEntryV1 {
     pub trust_tier_after: Option<TrustTier>,
     #[serde(default)]
     pub martingale_wealth: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_config: Option<BudgetPoolInitConfigV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub martingale_state: Option<MartingaleSnapshotV1>,
     pub prev_hash_blake3: String,
     pub entry_hash_blake3: String,
     pub timestamp_unix: u64,
@@ -486,15 +597,53 @@ impl BudgetLedgerEntryV1 {
         enc.write_str(&self.schema_version);
         enc.write_u64(self.seq);
         enc.write_str(&self.pool_id);
-        enc.write_str(self.parent_pool_id.as_deref().unwrap_or(""));
+        match &self.parent_pool_id {
+            Some(pid) => {
+                enc.write_bool(true);
+                enc.write_str(pid);
+            }
+            None => enc.write_bool(false),
+        }
         enc.write_str(&self.lease_id);
         enc.write_u64(self.lease_epoch);
         enc.write_u8(self.op as u8);
         enc.write_u64(self.amount_microusd);
         enc.write_u64(self.calls);
         enc.write_u64(self.tokens);
-        enc.write_u8(self.trust_tier_after.map_or(255, |t| t as u8));
-        enc.write_u64(self.martingale_wealth.map_or(0, f64::to_bits));
+        match self.trust_tier_after {
+            Some(t) => {
+                enc.write_bool(true);
+                enc.write_u8(t as u8);
+            }
+            None => enc.write_bool(false),
+        }
+        match self.martingale_wealth {
+            Some(w) => {
+                enc.write_bool(true);
+                enc.write_u64(w.to_bits());
+            }
+            None => enc.write_bool(false),
+        }
+        if let Some(ref cfg) = self.init_config {
+            enc.write_bool(true);
+            enc.write_bool(cfg.can_report_cost);
+            enc.write_bool(cfg.outward_or_money_or_zone_c);
+            enc.write_u64(cfg.p0.to_bits());
+            enc.write_u64(cfg.alpha.to_bits());
+            enc.write_u8(cfg.max_allowed_tier as u8);
+        } else {
+            enc.write_bool(false);
+        }
+        if let Some(ref ms) = self.martingale_state {
+            enc.write_bool(true);
+            enc.write_u64(ms.step);
+            enc.write_u64(ms.base_wealth.to_bits());
+            enc.write_u64(ms.cp_active_sum.to_bits());
+            enc.write_u64(ms.cp_residual.to_bits());
+            enc.write_u64(ms.demotion_count);
+        } else {
+            enc.write_bool(false);
+        }
         enc.write_str(&self.prev_hash_blake3);
         enc.write_u64(self.timestamp_unix);
         enc.digest_hex()
@@ -639,6 +788,16 @@ impl TrajectoryAtifV1 {
                 limit: MAX_LOGBOOK_INDEX_BYTES,
             });
         }
+        if self.steps.is_empty() {
+            return Err(ContractError::InvalidField(
+                "empty trajectory steps rejected".to_string(),
+            ));
+        }
+        if !self.outcome_grounded_durable {
+            return Err(ContractError::InvalidField(
+                "trajectory must be outcome_grounded_durable".to_string(),
+            ));
+        }
         let step_zones: Vec<SensitivityZone> = self.steps.iter().map(|s| s.sensitivity).collect();
         SensitivityZone::check_distillation_output(&step_zones, self.max_sensitivity)?;
 
@@ -714,4 +873,34 @@ pub struct PolicyDescribeRuleV1 {
     pub min_trust_tier: TrustTier,
     pub max_sensitivity: SensitivityZone,
     pub summary: String,
+}
+
+/// HarnessTax per-call token cost decomposition sample (`arXiv:2612.05657`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessTaxCallSampleV1 {
+    pub call_index: u64,
+    pub prefix_instructions_tokens: u64,
+    pub used_tool_schema_tokens: u64,
+    pub unused_tool_schema_tokens: u64,
+    pub accumulated_tool_output_tokens: u64,
+    pub new_output_tokens: u64,
+    pub subagent_overhead_tokens: u64,
+}
+
+/// Aggregated HarnessTax efficiency report across a session or benchmark run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HarnessTaxReportV1 {
+    pub schema_version: String,
+    pub total_calls: u64,
+    pub total_tokens: u64,
+    pub prefix_instructions_tokens: u64,
+    pub used_tool_schema_tokens: u64,
+    pub unused_tool_schema_tokens: u64,
+    pub accumulated_tool_output_tokens: u64,
+    pub new_output_tokens: u64,
+    pub subagent_overhead_tokens: u64,
+    pub unused_schema_share: f64,
+    pub rebilled_output_share: f64,
+    pub prefix_overhead_share: f64,
+    pub harness_tax_multiplier: f64,
 }

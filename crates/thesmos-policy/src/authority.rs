@@ -22,9 +22,10 @@ pub struct AuthorityRecord {
     pub content_hash_blake3: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
 pub enum AuthorityResolution {
-    Accepted(AuthorityRecord),
+    Accepted { record: AuthorityRecord },
     ConflictProposal {
         winner: AuthorityRecord,
         challenger: AuthorityRecord,
@@ -32,14 +33,20 @@ pub enum AuthorityResolution {
 }
 
 /// Arbitrates an incoming update against an existing record strictly by authority rank first.
+/// Ties on both rank and timestamp require identical content hash; differing content emits a conflict.
 pub fn resolve_authority_update(
     existing: &AuthorityRecord,
     incoming: &AuthorityRecord,
 ) -> AuthorityResolution {
     if incoming.rank < existing.rank
-        || (incoming.rank == existing.rank && incoming.timestamp_unix >= existing.timestamp_unix)
+        || (incoming.rank == existing.rank
+            && (incoming.timestamp_unix > existing.timestamp_unix
+                || (incoming.timestamp_unix == existing.timestamp_unix
+                    && incoming.content_hash_blake3 == existing.content_hash_blake3)))
     {
-        AuthorityResolution::Accepted(incoming.clone())
+        AuthorityResolution::Accepted {
+            record: incoming.clone(),
+        }
     } else {
         AuthorityResolution::ConflictProposal {
             winner: existing.clone(),

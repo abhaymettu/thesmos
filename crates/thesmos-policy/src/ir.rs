@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-use std::time::Instant;
+use std::collections::BTreeSet;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thesmos_contracts::{
@@ -11,6 +12,7 @@ use thesmos_contracts::{
 
 use crate::effects::{MediationEffect, MediationStage, fold_effects, validate_hook_declarations};
 use crate::error::PolicyError;
+use crate::grants::{GrantUsageStore, verify_grant_signature};
 use crate::path::{CanonicalPosixPath, glob_match_bytes};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,6 +44,13 @@ impl ActionRequest {
         enc.write_u8(self.sensitivity as u8);
         enc.write_bool(self.symlink_escape_marker);
         enc.write_u64(self.now_unix);
+        if let Some(ref grant) = self.grant {
+            enc.write_bool(true);
+            enc.write_bytes(&grant.signing_bytes());
+            enc.write_str(grant.signature_hex.as_deref().unwrap_or(""));
+        } else {
+            enc.write_bool(false);
+        }
         enc.digest_hex()
     }
 }
@@ -64,6 +73,7 @@ struct CompiledRule {
 pub struct PolicyIr {
     bundle: PolicyBundleV1,
     bundle_digest_blake3: String,
+    trusted_grant_issuers: BTreeSet<String>,
     forbid_rules: Vec<CompiledRule>,
     permit_rules: Vec<CompiledRule>,
 }
@@ -74,6 +84,7 @@ impl PolicyIr {
         validate_hook_declarations(&bundle.hooks)?;
 
         let bundle_digest_blake3 = bundle.canonical_digest_hex()?;
+        let trusted_grant_issuers = bundle.trusted_grant_issuers.clone();
 
         let mut forbid_rules = Vec::new();
         let mut permit_rules = Vec::new();
@@ -82,13 +93,14 @@ impl PolicyIr {
         sorted_rules.sort_by(|a, b| a.id.cmp(&b.id));
 
         for rule in sorted_rules {
+            let normalized_resource = normalize_resource_pattern(&rule.resource_pattern);
             let compiled = CompiledRule {
                 id: rule.id,
                 effect: rule.effect,
                 event: rule.event.into_bytes(),
                 principal_pattern: rule.principal_pattern.into_bytes(),
                 action_pattern: rule.action_pattern.into_bytes(),
-                resource_pattern: rule.resource_pattern.into_bytes(),
+                resource_pattern: normalized_resource.into_bytes(),
                 min_trust_tier: rule.min_trust_tier,
                 max_sensitivity: rule.max_sensitivity,
                 require_grant: rule.require_grant,
@@ -102,6 +114,7 @@ impl PolicyIr {
         Ok(Self {
             bundle,
             bundle_digest_blake3,
+            trusted_grant_issuers,
             forbid_rules,
             permit_rules,
         })
@@ -115,10 +128,30 @@ impl PolicyIr {
         &self.bundle
     }
 
+    pub fn trusted_grant_issuers(&self) -> &BTreeSet<String> {
+        &self.trusted_grant_issuers
+    }
+
     /// Evaluates an `ActionRequest` deterministically (fail-closed deny-by-default, deny-overrides-allow).
-    /// When `hook_effects` is empty, skips effect-fold allocation completely (`0.000 ms` overhead).
+    /// Requests that depend on a `require_grant` rule fail closed without a `GrantUsageStore`;
+    /// call `evaluate_with_grants` to verify and consume capability grants.
     pub fn evaluate(&self, req: &ActionRequest) -> DecisionReceiptV1 {
-        self.evaluate_with_hooks(req, MediationStage::Send, &[])
+        self.evaluate_with_hooks_and_grants(req, MediationStage::Send, &[], None, None)
+    }
+
+    pub fn evaluate_with_grants(
+        &self,
+        req: &ActionRequest,
+        extra_trusted_issuers: Option<&BTreeSet<String>>,
+        grant_store: Option<&mut GrantUsageStore>,
+    ) -> DecisionReceiptV1 {
+        self.evaluate_with_hooks_and_grants(
+            req,
+            MediationStage::Send,
+            &[],
+            extra_trusted_issuers,
+            grant_store,
+        )
     }
 
     pub fn evaluate_with_hooks(
@@ -127,10 +160,22 @@ impl PolicyIr {
         stage: MediationStage,
         hook_effects: &[MediationEffect],
     ) -> DecisionReceiptV1 {
+        self.evaluate_with_hooks_and_grants(req, stage, hook_effects, None, None)
+    }
+
+    pub fn evaluate_with_hooks_and_grants(
+        &self,
+        req: &ActionRequest,
+        stage: MediationStage,
+        hook_effects: &[MediationEffect],
+        extra_trusted_issuers: Option<&BTreeSet<String>>,
+        grant_store: Option<&mut GrantUsageStore>,
+    ) -> DecisionReceiptV1 {
         let t0 = Instant::now();
         let action_digest = req.digest_hex();
 
-        let (base_decision, matched_ids, reason, items_checked) = self.eval_core(req);
+        let (base_decision, matched_ids, reason, items_checked) =
+            self.eval_core(req, extra_trusted_issuers, grant_store);
 
         let (final_decision, final_reason) = if hook_effects.is_empty() {
             (base_decision, reason)
@@ -139,6 +184,11 @@ impl PolicyIr {
                 Ok(folded) => {
                     let msg = if let Some((code, detail)) = folded.abort_detail {
                         format!("aborted by hook ({code}): {detail}")
+                    } else if folded.decision != base_decision {
+                        format!(
+                            "decision modified by hook from {base_decision:?} to {:?} (base: {reason})",
+                            folded.decision
+                        )
                     } else {
                         reason
                     };
@@ -171,7 +221,12 @@ impl PolicyIr {
         receipt
     }
 
-    fn eval_core(&self, req: &ActionRequest) -> (DecisionOutcome, Vec<String>, String, u64) {
+    fn eval_core(
+        &self,
+        req: &ActionRequest,
+        extra_trusted_issuers: Option<&BTreeSet<String>>,
+        grant_store: Option<&mut GrantUsageStore>,
+    ) -> (DecisionOutcome, Vec<String>, String, u64) {
         if req.symlink_escape_marker {
             return (
                 DecisionOutcome::Deny,
@@ -206,7 +261,8 @@ impl PolicyIr {
             );
         }
 
-        let mut matched_permits = Vec::new();
+        let mut unconditional_permits = Vec::new();
+        let mut grant_required_permits = Vec::new();
         let mut escalation_reason: Option<String> = None;
 
         for rule in &self.permit_rules {
@@ -233,22 +289,53 @@ impl PolicyIr {
                 continue;
             }
             if rule.require_grant {
-                match verify_grant_for_request(req, &canonical_path) {
-                    Ok(()) => matched_permits.push(rule.id.clone()),
-                    Err(msg) => escalation_reason = Some(msg),
-                }
+                grant_required_permits.push(rule.id.clone());
             } else {
-                matched_permits.push(rule.id.clone());
+                unconditional_permits.push(rule.id.clone());
             }
         }
 
-        if !matched_permits.is_empty() {
+        if !unconditional_permits.is_empty() {
             return (
                 DecisionOutcome::Allow,
-                matched_permits,
+                unconditional_permits,
                 "explicit permit rule matched".to_string(),
                 items_checked,
             );
+        }
+
+        if !grant_required_permits.is_empty() {
+            let effective_trusted: std::borrow::Cow<'_, BTreeSet<String>> =
+                match extra_trusted_issuers {
+                    None => std::borrow::Cow::Borrowed(&self.trusted_grant_issuers),
+                    Some(extra) if extra.is_empty() => {
+                        std::borrow::Cow::Borrowed(&self.trusted_grant_issuers)
+                    }
+                    Some(extra) => {
+                        let mut merged = self.trusted_grant_issuers.clone();
+                        merged.extend(extra.iter().cloned());
+                        std::borrow::Cow::Owned(merged)
+                    }
+                };
+
+            match verify_grant_for_request(
+                req,
+                &canonical_path,
+                effective_trusted.as_ref(),
+                grant_store,
+            ) {
+                Ok(()) => {
+                    return (
+                        DecisionOutcome::Allow,
+                        grant_required_permits,
+                        "explicit permit rule matched with verified capability grant".to_string(),
+                        items_checked,
+                    );
+                }
+                Err(msg) => {
+                    escalation_reason = Some(msg);
+                }
+            }
         }
 
         if let Some(reason) = escalation_reason {
@@ -308,6 +395,29 @@ impl PolicyIr {
     }
 }
 
+fn normalize_resource_pattern(pattern: &str) -> String {
+    if pattern == "*" || !pattern.starts_with('/') {
+        return pattern.to_string();
+    }
+    let mut out = String::with_capacity(pattern.len());
+    let mut prev_slash = false;
+    for ch in pattern.chars() {
+        if ch == '/' {
+            if !prev_slash {
+                out.push('/');
+                prev_slash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_slash = false;
+        }
+    }
+    while out.len() > 1 && out.ends_with('/') {
+        out.pop();
+    }
+    out
+}
+
 fn rule_matches_target(rule: &CompiledRule, req: &ActionRequest, canonical_path: &[u8]) -> bool {
     glob_match_bytes(&rule.event, req.event.as_bytes())
         && glob_match_bytes(&rule.principal_pattern, req.principal.as_bytes())
@@ -318,6 +428,8 @@ fn rule_matches_target(rule: &CompiledRule, req: &ActionRequest, canonical_path:
 fn verify_grant_for_request(
     req: &ActionRequest,
     canonical_path: &CanonicalPosixPath,
+    trusted_issuers: &BTreeSet<String>,
+    grant_store: Option<&mut GrantUsageStore>,
 ) -> Result<(), String> {
     let grant = req
         .grant
@@ -326,6 +438,7 @@ fn verify_grant_for_request(
     grant
         .validate()
         .map_err(|e| format!("invalid capability grant: {e}"))?;
+    verify_grant_signature(grant, trusted_issuers)?;
     if grant.subject != req.principal && grant.subject != "*" {
         return Err(format!(
             "grant subject '{}' does not match principal '{}'",
@@ -335,8 +448,25 @@ fn verify_grant_for_request(
     if grant.max_uses == 0 {
         return Err("capability grant exhausted (max_uses == 0)".to_string());
     }
-    if req.now_unix > grant.expires_at_unix {
+    let effective_now_unix = if req.now_unix > 0 {
+        req.now_unix
+    } else {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    };
+    if effective_now_unix == 0 || effective_now_unix > grant.expires_at_unix {
         return Err("capability grant expired".to_string());
+    }
+    if (req.action.starts_with("outward.") || req.action.starts_with("net."))
+        && !grant.outward_allowed
+    {
+        return Err("capability grant does not permit outward/network actions".to_string());
+    }
+    if (req.action.starts_with("money.") || req.action.starts_with("budget."))
+        && !grant.money_allowed
+    {
+        return Err("capability grant does not permit money/budget actions".to_string());
     }
     if req.sensitivity > grant.max_sensitivity {
         return Err("request sensitivity exceeds grant ceiling".to_string());
@@ -363,5 +493,11 @@ fn verify_grant_for_request(
     if !path_ok {
         return Err("resource path outside grant allowed_path_prefixes".to_string());
     }
+    let store = grant_store.ok_or_else(|| {
+        "grant usage store required to enforce single-use max_uses".to_string()
+    })?;
+    store
+        .check_and_consume(grant, effective_now_unix)
+        .map_err(|e| e.to_string())?;
     Ok(())
 }

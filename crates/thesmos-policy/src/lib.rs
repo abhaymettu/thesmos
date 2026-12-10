@@ -3,14 +3,16 @@
 pub mod authority;
 pub mod effects;
 pub mod error;
+pub mod grants;
 pub mod ir;
 pub mod path;
 
 pub use authority::{AuthorityRecord, AuthorityResolution, SourceAuthorityRank, resolve_authority_update};
 pub use effects::{FoldedEffects, MediationEffect, MediationStage, fold_effects, validate_hook_declarations};
 pub use error::PolicyError;
+pub use grants::{GrantUsageStore, verify_grant_signature};
 pub use ir::{ActionRequest, PolicyIr};
-pub use path::{CanonicalPosixPath, glob_match_bytes};
+pub use path::{CanonicalPosixPath, MAX_PATH_BYTES, glob_match_bytes};
 
 #[cfg(test)]
 mod tests {
@@ -75,12 +77,20 @@ mod tests {
             hooks: vec![],
             p0_null_violation_rate: 0.01,
             alpha: 0.01,
+            trusted_grant_issuers: std::collections::BTreeSet::new(),
         }
     }
 
     #[test]
     fn deny_by_default_and_deny_overrides_allow() {
-        let ir = PolicyIr::compile(standard_bundle()).expect("compile");
+        use ed25519_dalek::{Signer, SigningKey};
+        use thesmos_contracts::bytes_to_hex;
+
+        let issuer_key = SigningKey::from_bytes(&[19u8; 32]);
+        let issuer_pk_hex = bytes_to_hex(&issuer_key.verifying_key().to_bytes());
+        let mut bundle = standard_bundle();
+        bundle.trusted_grant_issuers.insert(issuer_pk_hex.clone());
+        let ir = PolicyIr::compile(bundle).expect("compile");
 
         // Allowed workspace read
         let ok = ir.evaluate(&ActionRequest {
@@ -144,8 +154,8 @@ mod tests {
         });
         assert_eq!(ungranted.decision, DecisionOutcome::Deny);
 
-        // Valid grant succeeds
-        let grant = CapabilityGrantV1 {
+        // Valid signed grant with GrantUsageStore succeeds
+        let mut grant = CapabilityGrantV1 {
             schema_version: SCHEMA_CAPABILITY_GRANT_V1.to_string(),
             grant_id: "g-exec".to_string(),
             parent_grant_id: None,
@@ -160,19 +170,27 @@ mod tests {
             max_uses: 1,
             expires_at_unix: 200,
             signature_hex: None,
+            issuer_pubkey_hex: Some(issuer_pk_hex),
         };
-        let granted = ir.evaluate(&ActionRequest {
-            request_id: "r5".to_string(),
-            event: "PreToolUse".to_string(),
-            principal: "agent:builder".to_string(),
-            action: "proc.exec".to_string(),
-            resource: "/workspace/build.sh".to_string(),
-            trust_tier: TrustTier::L2FinalGate,
-            sensitivity: SensitivityZone::ZoneA,
-            symlink_escape_marker: false,
-            grant: Some(grant),
-            now_unix: 100,
-        });
+        let sig = issuer_key.sign(&grant.signing_bytes());
+        grant.signature_hex = Some(bytes_to_hex(&sig.to_bytes()));
+        let mut store = GrantUsageStore::in_memory();
+        let granted = ir.evaluate_with_grants(
+            &ActionRequest {
+                request_id: "r5".to_string(),
+                event: "PreToolUse".to_string(),
+                principal: "agent:builder".to_string(),
+                action: "proc.exec".to_string(),
+                resource: "/workspace/build.sh".to_string(),
+                trust_tier: TrustTier::L2FinalGate,
+                sensitivity: SensitivityZone::ZoneA,
+                symlink_escape_marker: false,
+                grant: Some(grant),
+                now_unix: 100,
+            },
+            None,
+            Some(&mut store),
+        );
         assert_eq!(granted.decision, DecisionOutcome::Allow);
     }
 
@@ -328,6 +346,372 @@ mod tests {
             res,
             AuthorityResolution::ConflictProposal { winner, .. } if winner == verified
         ));
+    }
+
+    #[test]
+    fn red_s3_unsigned_and_untrusted_grants_are_denied() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use thesmos_contracts::bytes_to_hex;
+
+        let trusted_key = SigningKey::from_bytes(&[21u8; 32]);
+        let untrusted_key = SigningKey::from_bytes(&[22u8; 32]);
+
+        let mut bundle = standard_bundle();
+        bundle
+            .trusted_grant_issuers
+            .insert(bytes_to_hex(&trusted_key.verifying_key().to_bytes()));
+        let ir = PolicyIr::compile(bundle).expect("compile");
+
+        // 1. Unsigned grant MUST be denied
+        let unsigned_grant = CapabilityGrantV1 {
+            schema_version: SCHEMA_CAPABILITY_GRANT_V1.to_string(),
+            grant_id: "g-unsigned".to_string(),
+            parent_grant_id: None,
+            issuer: "human".to_string(),
+            subject: "agent:builder".to_string(),
+            allowed_actions: vec!["proc.exec".to_string()],
+            allowed_path_prefixes: vec!["/workspace".to_string()],
+            max_sensitivity: SensitivityZone::ZoneB,
+            max_trust_tier: TrustTier::L2FinalGate,
+            outward_allowed: false,
+            money_allowed: false,
+            max_uses: 1,
+            expires_at_unix: 200,
+            signature_hex: None,
+            issuer_pubkey_hex: None,
+        };
+        let rcpt_unsigned = ir.evaluate(&ActionRequest {
+            request_id: "s3-unsigned".to_string(),
+            event: "PreToolUse".to_string(),
+            principal: "agent:builder".to_string(),
+            action: "proc.exec".to_string(),
+            resource: "/workspace/build.sh".to_string(),
+            trust_tier: TrustTier::L2FinalGate,
+            sensitivity: SensitivityZone::ZoneA,
+            symlink_escape_marker: false,
+            grant: Some(unsigned_grant),
+            now_unix: 100,
+        });
+        assert_eq!(
+            rcpt_unsigned.decision,
+            DecisionOutcome::Deny,
+            "unsigned grant MUST be denied, got {:?}",
+            rcpt_unsigned.decision
+        );
+
+        // 2. Grant signed by UNTRUSTED key MUST be denied
+        let mut untrusted_grant = CapabilityGrantV1 {
+            schema_version: SCHEMA_CAPABILITY_GRANT_V1.to_string(),
+            grant_id: "g-untrusted".to_string(),
+            parent_grant_id: None,
+            issuer: "attacker".to_string(),
+            subject: "agent:builder".to_string(),
+            allowed_actions: vec!["proc.exec".to_string()],
+            allowed_path_prefixes: vec!["/workspace".to_string()],
+            max_sensitivity: SensitivityZone::ZoneB,
+            max_trust_tier: TrustTier::L2FinalGate,
+            outward_allowed: false,
+            money_allowed: false,
+            max_uses: 1,
+            expires_at_unix: 200,
+            signature_hex: None,
+            issuer_pubkey_hex: Some(bytes_to_hex(&untrusted_key.verifying_key().to_bytes())),
+        };
+        let bad_sig = untrusted_key.sign(&untrusted_grant.signing_bytes());
+        untrusted_grant.signature_hex = Some(bytes_to_hex(&bad_sig.to_bytes()));
+        let rcpt_untrusted = ir.evaluate(&ActionRequest {
+            request_id: "s3-untrusted".to_string(),
+            event: "PreToolUse".to_string(),
+            principal: "agent:builder".to_string(),
+            action: "proc.exec".to_string(),
+            resource: "/workspace/build.sh".to_string(),
+            trust_tier: TrustTier::L2FinalGate,
+            sensitivity: SensitivityZone::ZoneA,
+            symlink_escape_marker: false,
+            grant: Some(untrusted_grant),
+            now_unix: 100,
+        });
+        assert_eq!(
+            rcpt_untrusted.decision,
+            DecisionOutcome::Deny,
+            "grant signed by untrusted key MUST be denied, got {:?}",
+            rcpt_untrusted.decision
+        );
+
+        // 3. Valid signed max_uses=1 grant from trusted key: allowed on use #1, denied on use #2 (in-memory)
+        let trusted_pk_hex = bytes_to_hex(&trusted_key.verifying_key().to_bytes());
+        let mut valid_grant = CapabilityGrantV1 {
+            schema_version: SCHEMA_CAPABILITY_GRANT_V1.to_string(),
+            grant_id: "g-single-use-mem".to_string(),
+            parent_grant_id: None,
+            issuer: "human".to_string(),
+            subject: "agent:builder".to_string(),
+            allowed_actions: vec!["proc.exec".to_string()],
+            allowed_path_prefixes: vec!["/workspace".to_string()],
+            max_sensitivity: SensitivityZone::ZoneB,
+            max_trust_tier: TrustTier::L2FinalGate,
+            outward_allowed: false,
+            money_allowed: false,
+            max_uses: 1,
+            expires_at_unix: 200,
+            signature_hex: None,
+            issuer_pubkey_hex: Some(trusted_pk_hex.clone()),
+        };
+        let sig = trusted_key.sign(&valid_grant.signing_bytes());
+        valid_grant.signature_hex = Some(bytes_to_hex(&sig.to_bytes()));
+
+        let req_valid = ActionRequest {
+            request_id: "s3-valid-1".to_string(),
+            event: "PreToolUse".to_string(),
+            principal: "agent:builder".to_string(),
+            action: "proc.exec".to_string(),
+            resource: "/workspace/build.sh".to_string(),
+            trust_tier: TrustTier::L2FinalGate,
+            sensitivity: SensitivityZone::ZoneA,
+            symlink_escape_marker: false,
+            grant: Some(valid_grant.clone()),
+            now_unix: 100,
+        };
+
+        // Stateless evaluate without GrantUsageStore denies fail-closed
+        let rcpt_no_store = ir.evaluate(&req_valid);
+        assert_eq!(rcpt_no_store.decision, DecisionOutcome::Deny);
+
+        let mut mem_store = GrantUsageStore::in_memory();
+        assert_eq!(mem_store.remaining_uses(&valid_grant), 1);
+        let use1 = ir.evaluate_with_grants(&req_valid, None, Some(&mut mem_store));
+        assert_eq!(use1.decision, DecisionOutcome::Allow);
+        assert_eq!(mem_store.remaining_uses(&valid_grant), 0);
+        let use2 = ir.evaluate_with_grants(&req_valid, None, Some(&mut mem_store));
+        assert_eq!(use2.decision, DecisionOutcome::Deny);
+
+        // 4. Durable file-backed GrantUsageStore enforces max_uses=1 across reload
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let store_path = std::env::temp_dir().join(format!("thesmos-grant-store-{nanos}.jsonl"));
+        {
+            let mut file_store = GrantUsageStore::open_or_create(&store_path).expect("open store");
+            let r1 = ir.evaluate_with_grants(&req_valid, None, Some(&mut file_store));
+            assert_eq!(r1.decision, DecisionOutcome::Allow);
+        }
+        {
+            let mut reloaded =
+                GrantUsageStore::open_or_create(&store_path).expect("reload store");
+            assert_eq!(reloaded.remaining_uses(&valid_grant), 0);
+            let r2 = ir.evaluate_with_grants(&req_valid, None, Some(&mut reloaded));
+            assert_eq!(r2.decision, DecisionOutcome::Deny);
+        }
+        // Tampered grant store fails closed
+        let raw = std::fs::read_to_string(&store_path).expect("read store");
+        let tampered = raw.replace("\"used_after\":1", "\"used_after\":0");
+        std::fs::write(&store_path, tampered).expect("write tampered");
+        assert!(matches!(
+            GrantUsageStore::open_or_create(&store_path),
+            Err(PolicyError::GrantStoreCorrupted { .. })
+        ));
+        let _ = std::fs::remove_file(&store_path);
+    }
+
+    #[test]
+    fn m1_path_length_cap_and_linear_time_glob_stress() {
+        let too_long = format!("/{}", "a".repeat(MAX_PATH_BYTES));
+        assert!(matches!(
+            CanonicalPosixPath::parse_raw(too_long.as_bytes()),
+            Err(PolicyError::PathTooLong { .. })
+        ));
+
+        let at_limit = format!("/{}", "a".repeat(MAX_PATH_BYTES - 1));
+        assert!(CanonicalPosixPath::parse_raw(at_limit.as_bytes()).is_ok());
+
+        // Classic backtracking trap: 100,000 'a's against "*a*a*...*a*b" and "*aaa...ab*"
+        let text = vec![b'a'; 100_000];
+        let pat_many_stars = format!("{}b", "*a".repeat(200));
+        let t0 = std::time::Instant::now();
+        assert!(!glob_match_bytes(pat_many_stars.as_bytes(), &text));
+        let dt_many = t0.elapsed();
+        assert!(
+            dt_many.as_micros() < 500,
+            "glob_match_bytes took {}us on 100k input with 200 stars (ceiling 500us)",
+            dt_many.as_micros()
+        );
+
+        let pat_mid = format!("*{}b*", "a".repeat(100));
+        let t1 = std::time::Instant::now();
+        assert!(!glob_match_bytes(pat_mid.as_bytes(), &text));
+        let dt_mid = t1.elapsed();
+        assert!(
+            dt_mid.as_micros() < 5_000,
+            "KMP linear glob took {}us on 100k input",
+            dt_mid.as_micros()
+        );
+
+        // Positive multi-segment matches
+        assert!(glob_match_bytes(b"a*b*c", b"axxxbyyyc"));
+        assert!(glob_match_bytes(b"a**c", b"ac"));
+        assert!(glob_match_bytes(b"*", b""));
+        assert!(!glob_match_bytes(b"a*b*c", b"axxxb"));
+    }
+
+    #[test]
+    fn m6_hook_modified_decision_updates_receipt_reason() {
+        let ir = PolicyIr::compile(standard_bundle()).expect("compile");
+        let req = ActionRequest {
+            request_id: "m6-1".to_string(),
+            event: "PreToolUse".to_string(),
+            principal: "agent:builder".to_string(),
+            action: "fs.read".to_string(),
+            resource: "/workspace/src/main.rs".to_string(),
+            trust_tier: TrustTier::L1StageGated,
+            sensitivity: SensitivityZone::ZoneA,
+            symlink_escape_marker: false,
+            grant: None,
+            now_unix: 100,
+        };
+        let rcpt = ir.evaluate_with_hooks(
+            &req,
+            MediationStage::Send,
+            &[MediationEffect::SupplyDecision(DecisionOutcome::Deny)],
+        );
+        assert_eq!(rcpt.decision, DecisionOutcome::Deny);
+        assert!(
+            rcpt.reason.contains("modified by hook"),
+            "expected hook-modified reason, got: {}",
+            rcpt.reason
+        );
+    }
+
+    #[test]
+    fn u1_u2_u3_u5_grant_digest_expiry_default_effect_and_fold_commutativity() {
+        // U3: default_effect = Permit must fail closed
+        let mut bad_bundle = standard_bundle();
+        bad_bundle.default_effect = RuleEffect::Permit;
+        assert!(PolicyIr::compile(bad_bundle).is_err());
+
+        // U5 / C12: fold_effects is order-independent across ModifyDecision permutations
+        let fwd = fold_effects(
+            MediationStage::Complete,
+            DecisionOutcome::Allow,
+            &[
+                MediationEffect::ModifyDecision(DecisionOutcome::Deny),
+                MediationEffect::ModifyDecision(DecisionOutcome::Escalate),
+            ],
+        )
+        .expect("fwd fold");
+        let rev = fold_effects(
+            MediationStage::Complete,
+            DecisionOutcome::Allow,
+            &[
+                MediationEffect::ModifyDecision(DecisionOutcome::Escalate),
+                MediationEffect::ModifyDecision(DecisionOutcome::Deny),
+            ],
+        )
+        .expect("rev fold");
+        assert_eq!(fwd.decision, DecisionOutcome::Deny);
+        assert_eq!(fwd.decision, rev.decision);
+
+        // U2: ActionRequest::digest_hex changes when grant changes or is absent
+        let key = ed25519_dalek::SigningKey::from_bytes(&[77u8; 32]);
+        let pk_hex = thesmos_contracts::bytes_to_hex(&key.verifying_key().to_bytes());
+        let mut grant = CapabilityGrantV1 {
+            schema_version: SCHEMA_CAPABILITY_GRANT_V1.to_string(),
+            grant_id: "g-u1".to_string(),
+            parent_grant_id: None,
+            issuer: pk_hex.clone(),
+            subject: "agent:builder".to_string(),
+            allowed_actions: vec!["proc.exec".to_string()],
+            allowed_path_prefixes: vec!["/workspace".to_string()],
+            max_sensitivity: SensitivityZone::ZoneB,
+            max_trust_tier: TrustTier::L2FinalGate,
+            outward_allowed: false,
+            money_allowed: false,
+            max_uses: 1,
+            expires_at_unix: 1,
+            signature_hex: None,
+            issuer_pubkey_hex: Some(pk_hex.clone()),
+        };
+        let sig = ed25519_dalek::Signer::sign(&key, &grant.signing_bytes());
+        grant.signature_hex = Some(thesmos_contracts::bytes_to_hex(&sig.to_bytes()));
+
+        let req_no_grant = ActionRequest {
+            request_id: "u1-1".to_string(),
+            event: "PreToolUse".to_string(),
+            principal: "agent:builder".to_string(),
+            action: "proc.exec".to_string(),
+            resource: "/workspace/build.sh".to_string(),
+            trust_tier: TrustTier::L2FinalGate,
+            sensitivity: SensitivityZone::ZoneA,
+            symlink_escape_marker: false,
+            grant: None,
+            now_unix: 0,
+        };
+        let mut req_expired_now0 = req_no_grant.clone();
+        req_expired_now0.grant = Some(grant);
+        assert_ne!(
+            req_no_grant.digest_hex(),
+            req_expired_now0.digest_hex(),
+            "U2: ActionRequest::digest_hex must bind self.grant"
+        );
+
+        // U1: omitting now_unix (now_unix=0) MUST NOT bypass expired grant (expires_at_unix=1)
+        let mut bundle = standard_bundle();
+        bundle.trusted_grant_issuers.insert(pk_hex);
+        let ir = PolicyIr::compile(bundle).expect("compile");
+        let mut store = GrantUsageStore::in_memory();
+        let rcpt = ir.evaluate_with_grants(&req_expired_now0, None, Some(&mut store));
+        assert_eq!(rcpt.decision, DecisionOutcome::Deny);
+        assert!(rcpt.reason.contains("expired"), "got: {}", rcpt.reason);
+
+        // R8: trailing-slash / double-slash Forbid pattern must still match canonicalized resource
+        let mut r8_bundle = standard_bundle();
+        r8_bundle.rules.push(PolicyRuleV1 {
+            id: "forbid-trailing-slash".to_string(),
+            effect: RuleEffect::Forbid,
+            event: "*".to_string(),
+            principal_pattern: "*".to_string(),
+            action_pattern: "*".to_string(),
+            resource_pattern: "/workspace//protected/".to_string(),
+            min_trust_tier: TrustTier::L0Shadow,
+            max_sensitivity: SensitivityZone::ZoneC,
+            require_grant: false,
+            invariant_ids: vec!["R8".to_string()],
+            runtimes: vec!["claude".to_string()],
+            summary: "Forbid protected path with trailing slash".to_string(),
+        });
+        let r8_ir = PolicyIr::compile(r8_bundle).expect("compile r8");
+        let r8_rcpt = r8_ir.evaluate(&ActionRequest {
+            request_id: "r8-1".to_string(),
+            event: "PreToolUse".to_string(),
+            principal: "agent:builder".to_string(),
+            action: "fs.read".to_string(),
+            resource: "/workspace/protected/".to_string(),
+            trust_tier: TrustTier::L2FinalGate,
+            sensitivity: SensitivityZone::ZoneA,
+            symlink_escape_marker: false,
+            grant: None,
+            now_unix: 100,
+        });
+        assert_eq!(r8_rcpt.decision, DecisionOutcome::Deny);
+        assert_eq!(
+            r8_rcpt.matched_rule_ids,
+            vec!["forbid-trailing-slash".to_string()]
+        );
+
+        // R10: [Abort, ModifyDecision(Deny)] under baseline Allow folds to Abort cleanly
+        let abort_fold = fold_effects(
+            MediationStage::Complete,
+            DecisionOutcome::Allow,
+            &[
+                MediationEffect::Abort {
+                    code: "E1".to_string(),
+                    detail: "halt".to_string(),
+                },
+                MediationEffect::ModifyDecision(DecisionOutcome::Deny),
+            ],
+        )
+        .expect("abort + deny fold");
+        assert_eq!(abort_fold.decision, DecisionOutcome::Abort);
     }
 
     proptest! {

@@ -2,11 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
 use thesmos_contracts::{DecisionOutcome, HookDeclarationV1};
 
 use crate::error::PolicyError;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MediationStage {
     Enter,
     Send,
@@ -25,7 +26,8 @@ impl MediationStage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MediationEffect {
     Abort { code: String, detail: String },
     AttachContext { key: String, value: String },
@@ -142,9 +144,9 @@ pub fn fold_effects(
                 current_decision = current_decision.join_monotonic(*d);
             }
             MediationEffect::ModifyDecision(d) => {
-                if *d < baseline || *d < current_decision {
+                if *d < baseline {
                     return Err(PolicyError::MonotonicityViolation {
-                        from: format!("{current_decision:?}"),
+                        from: format!("{baseline:?}"),
                         to: format!("{d:?}"),
                     });
                 }

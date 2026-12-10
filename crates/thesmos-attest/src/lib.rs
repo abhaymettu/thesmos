@@ -166,6 +166,39 @@ mod tests {
     }
 
     #[test]
+    fn fixlist_r4_mixed_case_hex_duplicate_witness_rejected() {
+        let path = temp_ledger_path("r4-hexcase");
+        let w1 = WitnessKeypair::from_seed("w1", [31u8; 32]);
+        let w2 = WitnessKeypair::from_seed("w2", [32u8; 32]);
+        let trusted: BTreeSet<String> = [w1.pubkey_hex(), w2.pubkey_hex()].into_iter().collect();
+
+        let mut ledger = AttestationLedger::open_or_create(&path).expect("open");
+        let mut ev = ledger
+            .append_cosigned_commit(
+                AttestationKindV1::CommitBoundary,
+                "c-r4",
+                blake3_hex(b"r4"),
+                1,
+                100,
+                (&w1, &w2),
+            )
+            .expect("append");
+        // Replace witness 2 with witness 1's signature using UPPERCASE hex pubkey
+        let mut dup_upper = ev.witness_signatures[0].clone();
+        dup_upper.witness_id = "w1-upper".to_string();
+        dup_upper.pubkey_hex = dup_upper.pubkey_hex.to_uppercase();
+        ev.witness_signatures[1] = dup_upper;
+        ev.event_hash_blake3 = ev.compute_hash_hex();
+
+        assert!(matches!(
+            verify_2of2_witnesses(&ev, Some(&trusted)),
+            Err(AttestError::InsufficientWitnesses { found: 1, .. })
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+    }
+
+    #[test]
     fn atif_v17_deterministic_replay_and_divergence_detection() {
         let make_traj = |cow2: &str| {
             let mut t = TrajectoryAtifV1 {
@@ -228,6 +261,156 @@ mod tests {
         assert_eq!(
             drifted.divergence_channel,
             Some(DivergenceChannel::QuiescentCowRoot)
+        );
+    }
+
+    #[test]
+    fn red_s5_commit_boundary_without_trust_root_fails_closed() {
+        let path_commit = temp_ledger_path("s5-commit");
+        let attacker_a = WitnessKeypair::from_seed("attacker-a", [31u8; 32]);
+        let attacker_b = WitnessKeypair::from_seed("attacker-b", [32u8; 32]);
+
+        let mut ledger = AttestationLedger::open_or_create(&path_commit).expect("open");
+        ledger
+            .append_cosigned_commit(
+                AttestationKindV1::CommitBoundary,
+                "claim-commit",
+                blake3_hex(b"payload"),
+                1,
+                100,
+                (&attacker_a, &attacker_b),
+            )
+            .expect("append");
+
+        let res_none = verify_event_chain(ledger.events(), None);
+        assert!(
+            matches!(res_none, Err(AttestError::TrustRootRequired { seq: 1 })),
+            "verify_event_chain with None trust root MUST fail closed with TrustRootRequired, got {res_none:?}"
+        );
+        let file_none = verify_ledger_file(&path_commit, None);
+        assert!(
+            matches!(file_none, Err(AttestError::TrustRootRequired { seq: 1 })),
+            "verify_ledger_file with None trust root MUST fail closed with TrustRootRequired, got {file_none:?}"
+        );
+
+        let one_key: BTreeSet<String> = [attacker_a.pubkey_hex()].into_iter().collect();
+        let res_one = verify_event_chain(ledger.events(), Some(&one_key));
+        assert!(
+            matches!(res_one, Err(AttestError::TrustRootRequired { seq: 1 })),
+            "verify_event_chain with < 2 trusted keys MUST fail closed with TrustRootRequired, got {res_one:?}"
+        );
+
+        // Reopening a ledger containing CommitBoundary without trusted witnesses also fails closed
+        let reopen_none = AttestationLedger::open_or_create(&path_commit);
+        assert!(matches!(
+            reopen_none,
+            Err(AttestError::TrustRootRequired { seq: 1 })
+        ));
+        let trusted_both: BTreeSet<String> = [attacker_a.pubkey_hex(), attacker_b.pubkey_hex()]
+            .into_iter()
+            .collect();
+        let reopened = AttestationLedger::open_or_create_with_trusted_witnesses(
+            &path_commit,
+            Some(&trusted_both),
+        )
+        .expect("reopen with trusted witnesses");
+        assert_eq!(reopened.events().len(), 1);
+
+        let _ = std::fs::remove_file(&path_commit);
+
+        // AtifSeal also fails closed without trusted witnesses
+        let path_seal = temp_ledger_path("s5-atif-seal");
+        let mut seal_ledger = AttestationLedger::open_or_create(&path_seal).expect("open seal");
+        seal_ledger
+            .append_cosigned_commit(
+                AttestationKindV1::AtifSeal,
+                "claim-atif-seal",
+                blake3_hex(b"traj-digest"),
+                1,
+                101,
+                (&attacker_a, &attacker_b),
+            )
+            .expect("append seal");
+        assert!(matches!(
+            verify_event_chain(seal_ledger.events(), None),
+            Err(AttestError::TrustRootRequired { seq: 1 })
+        ));
+        let _ = std::fs::remove_file(&path_seal);
+
+        // Local-only ledger (no CommitBoundary/AtifSeal) must still verify with None
+        let path_local = temp_ledger_path("s5-local");
+        let mut local_ledger = AttestationLedger::open_or_create(&path_local).expect("open local");
+        local_ledger
+            .append_event(
+                AttestationKindV1::PolicyDecision,
+                "claim-local",
+                blake3_hex(b"local"),
+                1,
+                100,
+            )
+            .expect("append local");
+        let local_report = verify_ledger_file(&path_local, None).expect("local ledger ok");
+        assert!(local_report.valid);
+        let _ = std::fs::remove_file(&path_local);
+    }
+
+    #[test]
+    fn red_s6_empty_and_non_durable_atif_rejected_by_validator_and_replay() {
+        let mut empty = TrajectoryAtifV1 {
+            schema_version: SCHEMA_TRAJECTORY_ATIF_V1.to_string(),
+            atif_version: ATIF_SPEC_VERSION.to_string(),
+            trajectory_id: "traj-empty-attest".to_string(),
+            prompt_template_blake3: blake3_hex(b"tmpl"),
+            writer_records: vec![],
+            max_sensitivity: SensitivityZone::ZoneA,
+            outcome_grounded_durable: true,
+            logbook_index_bytes: 128,
+            steps: vec![],
+            final_cow_root_blake3: blake3_hex(b"root"),
+            trajectory_digest_blake3: String::new(),
+        };
+        empty.trajectory_digest_blake3 = empty.compute_digest_hex();
+
+        assert!(
+            validate_atif_trajectory(&empty).is_err(),
+            "validate_atif_trajectory MUST reject empty steps"
+        );
+        assert!(
+            verify_atif_replay(&empty, &empty).is_err(),
+            "verify_atif_replay MUST reject empty steps"
+        );
+
+        let mut non_durable = TrajectoryAtifV1 {
+            schema_version: SCHEMA_TRAJECTORY_ATIF_V1.to_string(),
+            atif_version: ATIF_SPEC_VERSION.to_string(),
+            trajectory_id: "traj-non-durable-attest".to_string(),
+            prompt_template_blake3: blake3_hex(b"tmpl"),
+            writer_records: vec![],
+            max_sensitivity: SensitivityZone::ZoneA,
+            outcome_grounded_durable: false,
+            logbook_index_bytes: 128,
+            steps: vec![AtifStepV1 {
+                step_id: 1,
+                actor: "agent".to_string(),
+                raw_message: "ok".to_string(),
+                message_edits: vec![],
+                policy_decision_digest: blake3_hex(b"dec"),
+                quiescent_cow_root_blake3: blake3_hex(b"cow"),
+                sensitivity: SensitivityZone::ZoneA,
+                redacted: false,
+                timestamp_unix: 100,
+            }],
+            final_cow_root_blake3: blake3_hex(b"cow"),
+            trajectory_digest_blake3: String::new(),
+        };
+        non_durable.trajectory_digest_blake3 = non_durable.compute_digest_hex();
+        assert!(
+            validate_atif_trajectory(&non_durable).is_err(),
+            "validate_atif_trajectory MUST reject outcome_grounded_durable=false"
+        );
+        assert!(
+            verify_atif_replay(&non_durable, &non_durable).is_err(),
+            "verify_atif_replay MUST reject outcome_grounded_durable=false"
         );
     }
 }

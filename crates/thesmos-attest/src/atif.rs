@@ -9,7 +9,9 @@ use crate::error::AttestError;
 #[serde(rename_all = "snake_case")]
 pub enum DivergenceChannel {
     PromptTemplate,
+    WriterRecords,
     StepCount,
+    StepMetadata,
     MessageEdits,
     RawMessage,
     PolicyDecision,
@@ -28,6 +30,16 @@ pub struct ReplayVerification {
 /// and `<= 2048 B` logbook index cap.
 pub fn validate_atif_trajectory(traj: &TrajectoryAtifV1) -> Result<(), AttestError> {
     traj.validate()?;
+    if traj.steps.is_empty() {
+        return Err(AttestError::AtifVerificationFailed(
+            "empty trajectory steps rejected".to_string(),
+        ));
+    }
+    if !traj.outcome_grounded_durable {
+        return Err(AttestError::AtifVerificationFailed(
+            "trajectory must be outcome_grounded_durable".to_string(),
+        ));
+    }
     if let Some(last) = traj.steps.last()
         && last.quiescent_cow_root_blake3 != traj.final_cow_root_blake3
     {
@@ -69,11 +81,30 @@ pub fn verify_atif_replay(
             divergence_channel: Some(DivergenceChannel::PromptTemplate),
         });
     }
+    if recorded.writer_records != candidate.writer_records
+        || recorded.max_sensitivity != candidate.max_sensitivity
+        || recorded.outcome_grounded_durable != candidate.outcome_grounded_durable
+    {
+        return Ok(ReplayVerification {
+            deterministic_match: false,
+            steps_replayed: 0,
+            divergence_step: Some(0),
+            divergence_channel: Some(DivergenceChannel::WriterRecords),
+        });
+    }
 
     let common = recorded.steps.len().min(candidate.steps.len());
     for idx in 0..common {
         let a = &recorded.steps[idx];
         let b = &candidate.steps[idx];
+        if a.actor != b.actor || a.sensitivity != b.sensitivity || a.redacted != b.redacted {
+            return Ok(ReplayVerification {
+                deterministic_match: false,
+                steps_replayed: idx,
+                divergence_step: Some(a.step_id),
+                divergence_channel: Some(DivergenceChannel::StepMetadata),
+            });
+        }
         if a.message_edits != b.message_edits {
             return Ok(ReplayVerification {
                 deterministic_match: false,
@@ -115,6 +146,17 @@ pub fn verify_atif_replay(
             divergence_step: Some((common + 1) as u64),
             divergence_channel: Some(DivergenceChannel::StepCount),
         });
+    }
+
+    if common == 0 {
+        return Err(AttestError::AtifVerificationFailed(
+            "cannot verify replay with zero steps".to_string(),
+        ));
+    }
+    if recorded.final_cow_root_blake3 != candidate.final_cow_root_blake3 {
+        return Err(AttestError::AtifVerificationFailed(
+            "final_cow_root_blake3 mismatch".to_string(),
+        ));
     }
 
     Ok(ReplayVerification {

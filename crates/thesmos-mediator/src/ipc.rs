@@ -1,15 +1,22 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use thesmos_contracts::{DecisionReceiptV1, PolicyDescribeV1};
-use thesmos_policy::{ActionRequest, PolicyIr};
+use thesmos_contracts::{DecisionReceiptV1, PolicyDescribeV1, SensitivityZone, TrustTier};
+use thesmos_policy::{
+    ActionRequest, AuthorityRecord, AuthorityResolution, GrantUsageStore, MediationEffect,
+    MediationStage, PolicyIr, resolve_authority_update,
+};
+use thesmos_sandbox::{PeerCredentials, ProcessLifecycle, get_peer_credentials};
 
 use crate::capabilities::{OsCapabilityProfile, detect_os_capabilities};
 use crate::error::MediatorError;
+use crate::exec::{MediatedExecResult, MediatedExecSpec, execute_single_shot_with_grants};
 
 pub const MAX_IPC_FRAME_BYTES: usize = 1_048_576;
 
@@ -17,9 +24,27 @@ pub const MAX_IPC_FRAME_BYTES: usize = 1_048_576;
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum MediatorRpcRequest {
     Ping,
-    EvaluatePolicy { request: Box<ActionRequest> },
+    EvaluatePolicy {
+        request: Box<ActionRequest>,
+        #[serde(default)]
+        stage: Option<MediationStage>,
+        #[serde(default)]
+        hook_effects: Vec<MediationEffect>,
+    },
     DescribePolicy,
     GetCapabilities,
+    ResolveAuthority {
+        existing: AuthorityRecord,
+        incoming: AuthorityRecord,
+    },
+    ExecuteCommand {
+        principal: String,
+        trust_tier: TrustTier,
+        sensitivity: SensitivityZone,
+        command: Vec<String>,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +54,8 @@ pub enum MediatorRpcResponse {
     Decision { receipt: DecisionReceiptV1 },
     PolicyDescription { description: PolicyDescribeV1 },
     Capabilities { profile: OsCapabilityProfile },
+    Authority { resolution: AuthorityResolution },
+    ExecResult { result: Box<MediatedExecResult> },
     Error { message: String },
 }
 
@@ -71,21 +98,69 @@ pub fn read_framed_json<R: Read, T: for<'de> Deserialize<'de>>(
 }
 
 /// 1:1 per-session `H1` `AF_UNIX SOCK_STREAM` mediator server.
+/// Authenticates every peer via `SO_PEERCRED` (`getpeereid` on macOS) and enforces
+/// atomic single-use capability grant consumption, hook folding, authority arbitration, and confined exec.
 #[derive(Debug)]
 pub struct SessionMediator {
     policy: PolicyIr,
+    expected_uid: Option<u32>,
+    extra_trusted_issuers: BTreeSet<String>,
+    grant_store: Mutex<GrantUsageStore>,
 }
 
 impl SessionMediator {
     pub fn new(policy: PolicyIr) -> Self {
-        Self { policy }
+        Self {
+            policy,
+            expected_uid: None,
+            extra_trusted_issuers: BTreeSet::new(),
+            grant_store: Mutex::new(GrantUsageStore::in_memory()),
+        }
+    }
+
+    pub fn with_expected_uid(mut self, uid: u32) -> Self {
+        self.expected_uid = Some(uid);
+        self
+    }
+
+    pub fn with_trusted_issuers(mut self, issuers: BTreeSet<String>) -> Self {
+        self.extra_trusted_issuers = issuers;
+        self
+    }
+
+    pub fn with_grant_store(mut self, store: GrantUsageStore) -> Self {
+        self.grant_store = Mutex::new(store);
+        self
     }
 
     pub fn handle_request(&self, req: MediatorRpcRequest) -> MediatorRpcResponse {
         match req {
             MediatorRpcRequest::Ping => MediatorRpcResponse::Pong,
-            MediatorRpcRequest::EvaluatePolicy { request } => {
-                let receipt = self.policy.evaluate(&request);
+            MediatorRpcRequest::EvaluatePolicy {
+                request,
+                stage,
+                hook_effects,
+            } => {
+                let extra = if self.extra_trusted_issuers.is_empty() {
+                    None
+                } else {
+                    Some(&self.extra_trusted_issuers)
+                };
+                let mut guard = match self.grant_store.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        return MediatorRpcResponse::Error {
+                            message: "grant store lock poisoned (fail-closed)".to_string(),
+                        };
+                    }
+                };
+                let receipt = self.policy.evaluate_with_hooks_and_grants(
+                    &request,
+                    stage.unwrap_or(MediationStage::Send),
+                    &hook_effects,
+                    extra,
+                    Some(&mut guard),
+                );
                 MediatorRpcResponse::Decision { receipt }
             }
             MediatorRpcRequest::DescribePolicy => MediatorRpcResponse::PolicyDescription {
@@ -94,16 +169,116 @@ impl SessionMediator {
             MediatorRpcRequest::GetCapabilities => MediatorRpcResponse::Capabilities {
                 profile: detect_os_capabilities(),
             },
+            MediatorRpcRequest::ResolveAuthority { existing, incoming } => {
+                MediatorRpcResponse::Authority {
+                    resolution: resolve_authority_update(&existing, &incoming),
+                }
+            }
+            MediatorRpcRequest::ExecuteCommand {
+                principal,
+                trust_tier,
+                sensitivity,
+                command,
+                timeout_ms,
+            } => {
+                let mut guard = match self.grant_store.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        return MediatorRpcResponse::Error {
+                            message: "grant store lock poisoned (fail-closed)".to_string(),
+                        };
+                    }
+                };
+                let mut spec = MediatedExecSpec::new(principal, command);
+                spec.trust_tier = trust_tier;
+                spec.sensitivity = sensitivity;
+                spec.trusted_grant_issuers = self.extra_trusted_issuers.clone();
+                if let Some(ms) = timeout_ms {
+                    spec.lifecycle = ProcessLifecycle::Ephemeral {
+                        timeout_ms: ms,
+                        grace_ms: 250,
+                        max_output_bytes: 1_048_576,
+                    };
+                }
+                match execute_single_shot_with_grants(&self.policy, &spec, None, Some(&mut guard)) {
+                    Ok(res) => MediatorRpcResponse::ExecResult {
+                        result: Box::new(res),
+                    },
+                    Err(e) => MediatorRpcResponse::Error {
+                        message: e.to_string(),
+                    },
+                }
+            }
         }
     }
 
-    /// Serves a single `AF_UNIX SOCK_STREAM` connection (portable across macOS and Linux).
-    pub fn serve_one(&self, listener: &UnixListener) -> Result<(), MediatorError> {
+    fn authenticate_peer(&self, stream: &UnixStream) -> Result<PeerCredentials, MediatorError> {
+        let creds = get_peer_credentials(stream)?;
+        if cfg!(target_os = "linux") && creds.pid <= 0 {
+            return Err(MediatorError::UntrustedPeer {
+                pid: creds.pid,
+                uid: creds.uid,
+            });
+        }
+        if let Some(expected_uid) = self.expected_uid
+            && creds.uid != expected_uid
+        {
+            return Err(MediatorError::UntrustedPeer {
+                pid: creds.pid,
+                uid: creds.uid,
+            });
+        }
+        Ok(creds)
+    }
+
+    /// Serves a single `AF_UNIX SOCK_STREAM` connection after authenticating `SO_PEERCRED`.
+    pub fn serve_one(&self, listener: &UnixListener) -> Result<PeerCredentials, MediatorError> {
         let (mut stream, _) = listener.accept()?;
+        let creds = self.authenticate_peer(&stream)?;
         let req: MediatorRpcRequest = read_framed_json(&mut stream)?;
         let resp = self.handle_request(req);
         write_framed_json(&mut stream, &resp)?;
-        Ok(())
+        Ok(creds)
+    }
+
+    /// Serves up to `max_requests` sequential connections on the `AF_UNIX` listener.
+    pub fn serve_n(
+        &self,
+        listener: &UnixListener,
+        max_requests: usize,
+    ) -> Result<usize, MediatorError> {
+        let mut count = 0usize;
+        while count < max_requests {
+            self.serve_one(listener)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Serves multiple framed RPC calls on a single persistent warm `AF_UNIX` connection
+    /// until the peer closes the stream (used for `<= 0.45 ms` warm H1 mediation).
+    pub fn serve_connection_until_eof(
+        &self,
+        listener: &UnixListener,
+    ) -> Result<(PeerCredentials, usize), MediatorError> {
+        let (mut stream, _) = listener.accept()?;
+        let creds = self.authenticate_peer(&stream)?;
+        let mut served = 0usize;
+        loop {
+            let req: MediatorRpcRequest = match read_framed_json(&mut stream) {
+                Ok(r) => r,
+                Err(MediatorError::Io(e))
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            let resp = self.handle_request(req);
+            write_framed_json(&mut stream, &resp)?;
+            served += 1;
+        }
+        Ok((creds, served))
     }
 }
 

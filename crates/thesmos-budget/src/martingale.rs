@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-use thesmos_contracts::TrustTier;
+use serde::{Deserialize, Serialize};
+use thesmos_contracts::{MartingaleSnapshotV1, TrustTier};
 
 use crate::error::BudgetError;
 
@@ -34,7 +35,7 @@ pub struct VilleMartingale {
     demotion_count: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MartingaleStepOutcome {
     pub step: u64,
     pub wealth: f64,
@@ -50,14 +51,18 @@ impl VilleMartingale {
         initial_tier: TrustTier,
         outward_or_money_or_zone_c: bool,
     ) -> Result<Self, BudgetError> {
-        if !(0.0..1.0).contains(&p0) || p0 == 0.0 {
+        if !p0.is_finite() || !(0.0..1.0).contains(&p0) || p0 == 0.0 || !(0.95 / p0).is_finite() {
             return Err(BudgetError::InvalidParameter(
-                "p0 must be strictly in (0.0, 1.0)".to_string(),
+                "p0 must be strictly in (0.0, 1.0) with finite betting ceiling".to_string(),
             ));
         }
-        if !(0.0..1.0).contains(&alpha) || alpha == 0.0 {
+        if !alpha.is_finite()
+            || !(0.0..1.0).contains(&alpha)
+            || alpha == 0.0
+            || !(1.0 / alpha).is_finite()
+        {
             return Err(BudgetError::InvalidParameter(
-                "alpha must be strictly in (0.0, 1.0)".to_string(),
+                "alpha must be strictly in (0.0, 1.0) with finite threshold".to_string(),
             ));
         }
         let max_allowed_tier = if outward_or_money_or_zone_c {
@@ -175,7 +180,28 @@ impl VilleMartingale {
         Ok(self.trust_tier)
     }
 
-    pub(crate) fn force_tier_from_replay(&mut self, tier: TrustTier) {
+    pub fn snapshot(&self) -> MartingaleSnapshotV1 {
+        MartingaleSnapshotV1 {
+            step: self.step,
+            base_wealth: self.base_wealth,
+            cp_active_sum: self.cp_active_sum,
+            cp_residual: self.cp_residual,
+            demotion_count: self.demotion_count,
+        }
+    }
+
+    pub(crate) fn restore_from_replay(
+        &mut self,
+        tier: TrustTier,
+        snapshot: Option<&MartingaleSnapshotV1>,
+    ) {
         self.trust_tier = tier;
+        if let Some(s) = snapshot {
+            self.step = s.step;
+            self.base_wealth = s.base_wealth;
+            self.cp_active_sum = s.cp_active_sum;
+            self.cp_residual = s.cp_residual;
+            self.demotion_count = s.demotion_count;
+        }
     }
 }

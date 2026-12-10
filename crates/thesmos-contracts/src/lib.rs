@@ -11,9 +11,10 @@ pub use canonical::{
 pub use error::ContractError;
 pub use schemas::{
     ATIF_SPEC_VERSION, AtifStepV1, AttestationEventV1, AttestationKindV1, BudgetLedgerEntryV1,
-    BudgetOpV1, CapabilityGrantV1, DecisionOutcome, DecisionReceiptV1, HookDeclarationV1,
-    MAX_LOGBOOK_INDEX_BYTES, PolicyBundleV1, PolicyDescribeRuleV1, PolicyDescribeV1, PolicyRuleV1,
-    RuleEffect, SCHEMA_ATTESTATION_EVENT_V1, SCHEMA_BUDGET_LEDGER_V1, SCHEMA_CAPABILITY_GRANT_V1,
+    BudgetOpV1, BudgetPoolInitConfigV1, CapabilityGrantV1, DecisionOutcome, DecisionReceiptV1,
+    HarnessTaxCallSampleV1, HarnessTaxReportV1, HookDeclarationV1, MAX_LOGBOOK_INDEX_BYTES,
+    MartingaleSnapshotV1, PolicyBundleV1, PolicyDescribeRuleV1, PolicyDescribeV1, PolicyRuleV1, RuleEffect,
+    SCHEMA_ATTESTATION_EVENT_V1, SCHEMA_BUDGET_LEDGER_V1, SCHEMA_CAPABILITY_GRANT_V1,
     SCHEMA_DECISION_RECEIPT_V1, SCHEMA_POLICY_BUNDLE_V1, SCHEMA_POLICY_DESCRIBE_V1,
     SCHEMA_TRAJECTORY_ATIF_V1, SensitivityZone, TrajectoryAtifV1, TrustTier, WitnessSignatureV1,
     ZERO_HASH_HEX,
@@ -45,6 +46,7 @@ mod tests {
             hooks: vec![],
             p0_null_violation_rate: 0.01,
             alpha: 0.01,
+            trusted_grant_issuers: std::collections::BTreeSet::new(),
         }
     }
 
@@ -72,6 +74,7 @@ mod tests {
             max_uses: 5,
             expires_at_unix: 2_000_000_000,
             signature_hex: None,
+            issuer_pubkey_hex: None,
         };
         let grant_json = to_canonical_json(&grant).expect("grant json");
         let grant_rt = CapabilityGrantV1::from_json_str(&grant_json).expect("grant rt");
@@ -112,6 +115,8 @@ mod tests {
             tokens: 1000,
             trust_tier_after: Some(TrustTier::L2FinalGate),
             martingale_wealth: Some(1.0),
+            init_config: None,
+            martingale_state: None,
             prev_hash_blake3: ZERO_HASH_HEX.to_string(),
             entry_hash_blake3: String::new(),
             timestamp_unix: 1_765_324_801,
@@ -224,6 +229,7 @@ mod tests {
             max_uses: 2,
             expires_at_unix: 1000,
             signature_hex: None,
+            issuer_pubkey_hex: None,
         };
 
         let mut widened_path = parent.clone();
@@ -275,5 +281,134 @@ mod tests {
             traj.validate(),
             Err(ContractError::LogbookIndexCapExceeded { .. })
         ));
+    }
+
+    #[test]
+    fn red_s6_empty_and_non_durable_atif_trajectories_rejected() {
+        let mut empty = TrajectoryAtifV1 {
+            schema_version: SCHEMA_TRAJECTORY_ATIF_V1.to_string(),
+            atif_version: ATIF_SPEC_VERSION.to_string(),
+            trajectory_id: "traj-empty".to_string(),
+            prompt_template_blake3: blake3_hex(b"p"),
+            writer_records: vec![],
+            max_sensitivity: SensitivityZone::ZoneA,
+            outcome_grounded_durable: true,
+            logbook_index_bytes: 128,
+            steps: vec![],
+            final_cow_root_blake3: ZERO_HASH_HEX.to_string(),
+            trajectory_digest_blake3: String::new(),
+        };
+        empty.trajectory_digest_blake3 = empty.compute_digest_hex();
+        assert!(
+            matches!(empty.validate(), Err(ContractError::InvalidField(_))),
+            "empty steps trajectory must be rejected, got {:?}",
+            empty.validate()
+        );
+
+        let mut non_durable = TrajectoryAtifV1 {
+            schema_version: SCHEMA_TRAJECTORY_ATIF_V1.to_string(),
+            atif_version: ATIF_SPEC_VERSION.to_string(),
+            trajectory_id: "traj-non-durable".to_string(),
+            prompt_template_blake3: blake3_hex(b"p"),
+            writer_records: vec![],
+            max_sensitivity: SensitivityZone::ZoneA,
+            outcome_grounded_durable: false,
+            logbook_index_bytes: 128,
+            steps: vec![AtifStepV1 {
+                step_id: 1,
+                actor: "agent".to_string(),
+                raw_message: "hi".to_string(),
+                message_edits: vec![],
+                policy_decision_digest: blake3_hex(b"d"),
+                quiescent_cow_root_blake3: blake3_hex(b"c"),
+                sensitivity: SensitivityZone::ZoneA,
+                redacted: false,
+                timestamp_unix: 100,
+            }],
+            final_cow_root_blake3: blake3_hex(b"c"),
+            trajectory_digest_blake3: String::new(),
+        };
+        non_durable.trajectory_digest_blake3 = non_durable.compute_digest_hex();
+        assert!(
+            matches!(non_durable.validate(), Err(ContractError::InvalidField(_))),
+            "outcome_grounded_durable=false must be rejected, got {:?}",
+            non_durable.validate()
+        );
+    }
+
+    #[test]
+    fn fixlist_r11_plain15_plain16_grant_narrow_option_domain_sep_and_subnormals() {
+        let parent = CapabilityGrantV1 {
+            schema_version: SCHEMA_CAPABILITY_GRANT_V1.to_string(),
+            grant_id: "g-p".to_string(),
+            parent_grant_id: None,
+            issuer: "human".to_string(),
+            subject: "agent:alpha".to_string(),
+            allowed_actions: vec!["fs.read".to_string()],
+            allowed_path_prefixes: vec!["/workspace/repo".to_string()],
+            max_sensitivity: SensitivityZone::ZoneB,
+            max_trust_tier: TrustTier::L2FinalGate,
+            outward_allowed: false,
+            money_allowed: false,
+            max_uses: 2,
+            expires_at_unix: 1000,
+            signature_hex: None,
+            issuer_pubkey_hex: None,
+        };
+        let mut trav = parent.clone();
+        trav.grant_id = "g-trav".to_string();
+        trav.allowed_path_prefixes = vec!["/workspace/repo/../../etc".to_string()];
+        assert!(parent.narrow(&trav).is_err());
+
+        let mut widen_subj = parent.clone();
+        widen_subj.grant_id = "g-subj".to_string();
+        widen_subj.subject = "*".to_string();
+        assert!(parent.narrow(&widen_subj).is_err());
+
+        let mut empty_parent = parent.clone();
+        empty_parent.allowed_path_prefixes = vec![String::new()];
+        assert!(empty_parent.narrow(&parent).is_err());
+
+        // Plain #15: None vs Some("") and None vs Some(0.0) must never collide
+        let mut g_some_empty = parent.clone();
+        g_some_empty.parent_grant_id = Some(String::new());
+        assert_ne!(parent.signing_bytes(), g_some_empty.signing_bytes());
+
+        let e_none = BudgetLedgerEntryV1 {
+            schema_version: SCHEMA_BUDGET_LEDGER_V1.to_string(),
+            seq: 1,
+            pool_id: "p".to_string(),
+            parent_pool_id: None,
+            lease_id: "l".to_string(),
+            lease_epoch: 1,
+            op: BudgetOpV1::Reserve,
+            amount_microusd: 1,
+            calls: 1,
+            tokens: 1,
+            trust_tier_after: None,
+            martingale_wealth: None,
+            init_config: None,
+            martingale_state: None,
+            prev_hash_blake3: ZERO_HASH_HEX.to_string(),
+            entry_hash_blake3: String::new(),
+            timestamp_unix: 1,
+        };
+        let mut e_some_zero = e_none.clone();
+        e_some_zero.martingale_wealth = Some(0.0);
+        assert_ne!(e_none.compute_hash_hex(), e_some_zero.compute_hash_hex());
+        let mut e_some_empty_parent = e_none.clone();
+        e_some_empty_parent.parent_pool_id = Some(String::new());
+        assert_ne!(
+            e_none.compute_hash_hex(),
+            e_some_empty_parent.compute_hash_hex()
+        );
+
+        // Plain #16: subnormal p0/alpha rejected
+        let mut sub_bundle = sample_policy_bundle();
+        sub_bundle.p0_null_violation_rate = 1e-309;
+        assert!(sub_bundle.validate().is_err());
+        let mut sub_alpha = sample_policy_bundle();
+        sub_alpha.alpha = 1e-309;
+        assert!(sub_alpha.validate().is_err());
     }
 }

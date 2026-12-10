@@ -604,9 +604,11 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "thesmos-attest",
+ "thesmos-budget",
  "thesmos-contracts",
  "thesmos-mediator",
  "thesmos-policy",
+ "thesmos-sandbox",
 ]
 
 [[package]]
@@ -623,12 +625,14 @@ dependencies = [
 name = "thesmos-mediator"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "serde",
  "serde_json",
  "thesmos-attest",
  "thesmos-budget",
  "thesmos-contracts",
  "thesmos-policy",
+ "thesmos-sandbox",
  "thiserror",
 ]
 
@@ -636,7 +640,19 @@ dependencies = [
 name = "thesmos-policy"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "proptest",
+ "serde",
+ "serde_json",
+ "thesmos-contracts",
+ "thiserror",
+]
+
+[[package]]
+name = "thesmos-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
  "serde",
  "serde_json",
  "thesmos-contracts",

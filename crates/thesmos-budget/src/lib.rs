@@ -3,10 +3,12 @@
 pub mod error;
 pub mod martingale;
 pub mod pool;
+pub mod telemetry;
 
 pub use error::BudgetError;
 pub use martingale::{MartingaleStepOutcome, VilleMartingale};
 pub use pool::{ActiveLease, BudgetPoolManager, PoolConfig, PoolState};
+pub use telemetry::{HarnessTaxAccumulator, SCHEMA_HARNESS_TAX_REPORT_V1};
 
 #[cfg(test)]
 mod tests {
@@ -180,6 +182,7 @@ mod tests {
             max_uses: 1,
             expires_at_unix: 1000,
             signature_hex: None,
+            issuer_pubkey_hex: None,
         };
         assert!(matches!(
             mgr.promote_with_human_grant("dept-outward", &grant, &human_pub, 200),
@@ -196,6 +199,7 @@ mod tests {
 
         // Even signed promotion to L3 on outward pool is rejected
         let mut bad_l3 = grant.clone();
+        bad_l3.grant_id = "g-prom-l3".to_string();
         bad_l3.outward_allowed = false;
         bad_l3.max_trust_tier = TrustTier::L3BoundedAuto;
         let bad_sig = human_key.sign(&bad_l3.signing_bytes());
@@ -206,5 +210,515 @@ mod tests {
         ));
 
         let _ = std::fs::remove_file(&wal);
+    }
+
+    #[test]
+    fn red_s1_settle_enforces_calls_and_tokens_caps_fail_closed() {
+        let wal_calls = temp_wal_path("s1-calls");
+        let mut mgr_calls = BudgetPoolManager::open_or_create(&wal_calls).expect("open");
+        mgr_calls
+            .create_pool(
+                PoolConfig {
+                    pool_id: "root".to_string(),
+                    parent_pool_id: None,
+                    cap_microusd: 1_000_000,
+                    cap_calls: 1,
+                    cap_tokens: 1,
+                    can_report_cost: true,
+                    initial_trust_tier: TrustTier::L1StageGated,
+                    outward_or_money_or_zone_c: false,
+                    p0: 0.01,
+                    alpha: 0.01,
+                },
+                100,
+            )
+            .expect("create");
+        let lease_calls = mgr_calls
+            .reserve("root", "lease-calls", 1, 1, 1, 101)
+            .expect("reserve");
+        let err_calls = mgr_calls.settle("lease-calls", lease_calls.lease_epoch, 1, 1000, 1, 102);
+        assert!(
+            matches!(err_calls, Err(BudgetError::BudgetExhausted { .. })),
+            "expected BudgetExhausted for actual_calls=1000 > cap_calls=1, got {err_calls:?}"
+        );
+        assert_eq!(mgr_calls.pool("root").expect("pool").spent_calls, 0);
+        let _ = std::fs::remove_file(&wal_calls);
+
+        let wal_tokens = temp_wal_path("s1-tokens");
+        let mut mgr_tokens = BudgetPoolManager::open_or_create(&wal_tokens).expect("open");
+        mgr_tokens
+            .create_pool(
+                PoolConfig {
+                    pool_id: "root".to_string(),
+                    parent_pool_id: None,
+                    cap_microusd: 1_000_000,
+                    cap_calls: 1,
+                    cap_tokens: 1,
+                    can_report_cost: true,
+                    initial_trust_tier: TrustTier::L1StageGated,
+                    outward_or_money_or_zone_c: false,
+                    p0: 0.01,
+                    alpha: 0.01,
+                },
+                100,
+            )
+            .expect("create");
+        let lease_tokens = mgr_tokens
+            .reserve("root", "lease-tokens", 1, 1, 1, 101)
+            .expect("reserve");
+        let err_tokens = mgr_tokens.settle("lease-tokens", lease_tokens.lease_epoch, 1, 1, 1000, 102);
+        assert!(
+            matches!(err_tokens, Err(BudgetError::BudgetExhausted { .. })),
+            "expected BudgetExhausted for actual_tokens=1000 > cap_tokens=1, got {err_tokens:?}"
+        );
+        assert_eq!(mgr_tokens.pool("root").expect("pool").spent_tokens, 0);
+        let _ = std::fs::remove_file(&wal_tokens);
+    }
+
+    #[test]
+    fn red_s2_wal_recovery_preserves_security_config_and_rejects_tampering() {
+        let wal = temp_wal_path("s2-config");
+        let human_key = SigningKey::from_bytes(&[11u8; 32]);
+        let human_pub = human_key.verifying_key().to_bytes();
+
+        {
+            let mut mgr = BudgetPoolManager::open_or_create(&wal).expect("open");
+            mgr.create_pool(
+                PoolConfig {
+                    pool_id: "zone-c-unpriced".to_string(),
+                    parent_pool_id: None,
+                    cap_microusd: 1_000_000,
+                    cap_calls: 10,
+                    cap_tokens: 100_000,
+                    can_report_cost: false,
+                    initial_trust_tier: TrustTier::L1StageGated,
+                    outward_or_money_or_zone_c: true,
+                    p0: 0.05,
+                    alpha: 0.02,
+                },
+                100,
+            )
+            .expect("create");
+        }
+
+        let mut recovered = BudgetPoolManager::open_or_create(&wal).expect("reopen");
+        let state = recovered.pool("zone-c-unpriced").expect("pool");
+        assert!(
+            !state.config.can_report_cost,
+            "recovered pool must preserve can_report_cost == false"
+        );
+        assert!(
+            state.config.outward_or_money_or_zone_c,
+            "recovered pool must preserve outward_or_money_or_zone_c == true"
+        );
+        assert_eq!(state.martingale.max_allowed_tier(), TrustTier::L2FinalGate);
+        assert!((state.config.p0 - 0.05).abs() < 1e-12);
+        assert!((state.config.alpha - 0.02).abs() < 1e-12);
+
+        let res_err = recovered.reserve("zone-c-unpriced", "l-unpriced", 10, 1, 10, 101);
+        assert!(
+            matches!(res_err, Err(BudgetError::PricingUnavailable(_))),
+            "recovered unpriced pool must reject reserve with PricingUnavailable, got {res_err:?}"
+        );
+
+        let mut l3_grant = CapabilityGrantV1 {
+            schema_version: SCHEMA_CAPABILITY_GRANT_V1.to_string(),
+            grant_id: "g-l3-s2".to_string(),
+            parent_grant_id: None,
+            issuer: "human".to_string(),
+            subject: "zone-c-unpriced".to_string(),
+            allowed_actions: vec!["*".to_string()],
+            allowed_path_prefixes: vec!["/workspace".to_string()],
+            max_sensitivity: SensitivityZone::ZoneB,
+            max_trust_tier: TrustTier::L3BoundedAuto,
+            outward_allowed: false,
+            money_allowed: false,
+            max_uses: 1,
+            expires_at_unix: 1000,
+            signature_hex: None,
+            issuer_pubkey_hex: None,
+        };
+        let sig = human_key.sign(&l3_grant.signing_bytes());
+        l3_grant.signature_hex = Some(bytes_to_hex(&sig.to_bytes()));
+        let prom_err = recovered.promote_with_human_grant(
+            "zone-c-unpriced",
+            &l3_grant,
+            &human_pub,
+            200,
+        );
+        assert!(
+            matches!(prom_err, Err(BudgetError::PromotionDenied(_))),
+            "recovered outward/zone_c pool must reject promotion to L3, got {prom_err:?}"
+        );
+
+        // Tamper init_config in WAL JSONL (append a second line so first line isn't treated as torn tail)
+        let raw = std::fs::read_to_string(&wal).expect("read wal");
+        let tampered = raw.replace("\"can_report_cost\":false", "\"can_report_cost\":true");
+        let mut content = tampered;
+        content.push_str("\n{\"schema_version\":\"budget_ledger.v1\",\"seq\":2}\n");
+        std::fs::write(&wal, content).expect("write tampered");
+        let tamper_res = BudgetPoolManager::open_or_create(&wal);
+        assert!(
+            matches!(tamper_res, Err(BudgetError::WalCorrupted { .. })),
+            "tampered init_config in WAL must fail closed with WalCorrupted, got {tamper_res:?}"
+        );
+
+        let _ = std::fs::remove_file(&wal);
+    }
+
+    #[test]
+    fn red_s3_promotion_rejects_wrong_subject_and_single_use_replay_across_restart() {
+        let wal = temp_wal_path("s3-promote-replay");
+        let human_key = SigningKey::from_bytes(&[13u8; 32]);
+        let human_pub = human_key.verifying_key().to_bytes();
+
+        let mut grant_wrong_subject = CapabilityGrantV1 {
+            schema_version: SCHEMA_CAPABILITY_GRANT_V1.to_string(),
+            grant_id: "g-wrong-subj".to_string(),
+            parent_grant_id: None,
+            issuer: "human".to_string(),
+            subject: "other-pool".to_string(),
+            allowed_actions: vec!["*".to_string()],
+            allowed_path_prefixes: vec!["/workspace".to_string()],
+            max_sensitivity: SensitivityZone::ZoneB,
+            max_trust_tier: TrustTier::L2FinalGate,
+            outward_allowed: false,
+            money_allowed: false,
+            max_uses: 1,
+            expires_at_unix: 1000,
+            signature_hex: None,
+            issuer_pubkey_hex: None,
+        };
+        let sig_wrong = human_key.sign(&grant_wrong_subject.signing_bytes());
+        grant_wrong_subject.signature_hex = Some(bytes_to_hex(&sig_wrong.to_bytes()));
+
+        let mut grant_once = CapabilityGrantV1 {
+            schema_version: SCHEMA_CAPABILITY_GRANT_V1.to_string(),
+            grant_id: "g-once".to_string(),
+            parent_grant_id: None,
+            issuer: "human".to_string(),
+            subject: "target-pool".to_string(),
+            allowed_actions: vec!["*".to_string()],
+            allowed_path_prefixes: vec!["/workspace".to_string()],
+            max_sensitivity: SensitivityZone::ZoneB,
+            max_trust_tier: TrustTier::L2FinalGate,
+            outward_allowed: false,
+            money_allowed: false,
+            max_uses: 1,
+            expires_at_unix: 1000,
+            signature_hex: None,
+            issuer_pubkey_hex: None,
+        };
+        let sig_once = human_key.sign(&grant_once.signing_bytes());
+        grant_once.signature_hex = Some(bytes_to_hex(&sig_once.to_bytes()));
+
+        {
+            let mut mgr = BudgetPoolManager::open_or_create(&wal).expect("open");
+            mgr.create_pool(
+                PoolConfig {
+                    pool_id: "target-pool".to_string(),
+                    parent_pool_id: None,
+                    cap_microusd: 1_000_000,
+                    cap_calls: 10,
+                    cap_tokens: 100_000,
+                    can_report_cost: true,
+                    initial_trust_tier: TrustTier::L1StageGated,
+                    outward_or_money_or_zone_c: false,
+                    p0: 0.01,
+                    alpha: 0.01,
+                },
+                100,
+            )
+            .expect("create");
+
+            let wrong_res = mgr.promote_with_human_grant(
+                "target-pool",
+                &grant_wrong_subject,
+                &human_pub,
+                150,
+            );
+            assert!(
+                matches!(wrong_res, Err(BudgetError::PromotionDenied(_))),
+                "grant with mismatched subject must be rejected, got {wrong_res:?}"
+            );
+
+            // First use succeeds
+            let t1 = mgr
+                .promote_with_human_grant("target-pool", &grant_once, &human_pub, 151)
+                .expect("first use succeeds");
+            assert_eq!(t1, TrustTier::L2FinalGate);
+
+            // Second use before restart MUST fail
+            let replay_before =
+                mgr.promote_with_human_grant("target-pool", &grant_once, &human_pub, 152);
+            assert!(
+                matches!(replay_before, Err(BudgetError::PromotionDenied(_))),
+                "replaying max_uses=1 grant before restart must fail, got {replay_before:?}"
+            );
+        }
+
+        // Second use AFTER WAL reopen/crash recovery MUST ALSO fail
+        let mut recovered = BudgetPoolManager::open_or_create(&wal).expect("reopen");
+        let replay_after =
+            recovered.promote_with_human_grant("target-pool", &grant_once, &human_pub, 153);
+        assert!(
+            matches!(replay_after, Err(BudgetError::PromotionDenied(_))),
+            "replaying max_uses=1 grant after WAL reopen must fail, got {replay_after:?}"
+        );
+
+        let _ = std::fs::remove_file(&wal);
+    }
+
+    fn simple_pool_config(pool_id: &str) -> PoolConfig {
+        PoolConfig {
+            pool_id: pool_id.to_string(),
+            parent_pool_id: None,
+            cap_microusd: 1_000,
+            cap_calls: 2,
+            cap_tokens: 1_000,
+            can_report_cost: true,
+            initial_trust_tier: TrustTier::L1StageGated,
+            outward_or_money_or_zone_c: false,
+            p0: 0.01,
+            alpha: 0.01,
+        }
+    }
+
+    #[test]
+    fn m8_release_frees_reserved_capacity_with_epoch_fencing_and_persists() {
+        let wal = temp_wal_path("m8-release");
+        {
+            let mut mgr = BudgetPoolManager::open_or_create(&wal).expect("open");
+            mgr.create_pool(simple_pool_config("root"), 100)
+                .expect("create");
+            let lease = mgr.reserve("root", "lease-rel-1", 900, 2, 900, 101).expect("reserve");
+
+            assert!(matches!(
+                mgr.release("lease-rel-1", lease.lease_epoch + 1, 102),
+                Err(BudgetError::LeaseFenced { .. })
+            ));
+            let rel_entry = mgr
+                .release("lease-rel-1", lease.lease_epoch, 103)
+                .expect("release");
+            assert_eq!(rel_entry.op, thesmos_contracts::BudgetOpV1::Release);
+            let p = mgr.pool("root").expect("pool");
+            assert_eq!(
+                (p.reserved_microusd, p.reserved_calls, p.reserved_tokens, p.spent_microusd),
+                (0, 0, 0, 0)
+            );
+            assert!(matches!(
+                mgr.release("lease-rel-1", lease.lease_epoch, 104),
+                Err(BudgetError::DoubleSpendRejected(_))
+            ));
+            assert!(matches!(
+                mgr.settle("lease-rel-1", lease.lease_epoch, 10, 1, 10, 104),
+                Err(BudgetError::DoubleSpendRejected(_))
+            ));
+        }
+
+        let mut recovered = BudgetPoolManager::open_or_create(&wal).expect("reopen");
+        let p = recovered.pool("root").expect("pool");
+        assert_eq!((p.reserved_microusd, p.reserved_calls, p.reserved_tokens), (0, 0, 0));
+        assert!(matches!(
+            recovered.reserve("root", "lease-rel-1", 100, 1, 100, 105),
+            Err(BudgetError::DoubleSpendRejected(_))
+        ));
+        recovered
+            .reserve("root", "lease-rel-2", 900, 2, 900, 106)
+            .expect("freed capacity usable by new lease");
+        let _ = std::fs::remove_file(&wal);
+    }
+
+    #[test]
+    fn harness_tax_accumulator_zero_and_zero_productive_safe() {
+        use thesmos_contracts::HarnessTaxCallSampleV1;
+
+        let empty = HarnessTaxAccumulator::new().report();
+        assert_eq!(empty.schema_version, SCHEMA_HARNESS_TAX_REPORT_V1);
+        assert_eq!((empty.total_calls, empty.total_tokens), (0, 0));
+        assert_eq!(
+            (empty.unused_schema_share, empty.rebilled_output_share, empty.prefix_overhead_share),
+            (0.0, 0.0, 0.0)
+        );
+        assert_eq!(empty.harness_tax_multiplier, 1.0);
+
+        let mut zero_prod = HarnessTaxAccumulator::new();
+        zero_prod.record_call(&HarnessTaxCallSampleV1 {
+            call_index: 1,
+            prefix_instructions_tokens: 500,
+            used_tool_schema_tokens: 0,
+            unused_tool_schema_tokens: 500,
+            accumulated_tool_output_tokens: 0,
+            new_output_tokens: 0,
+            subagent_overhead_tokens: 0,
+        });
+        let zp = zero_prod.report();
+        assert!(zp.harness_tax_multiplier.is_finite());
+        assert_eq!(zp.harness_tax_multiplier, 1000.0);
+    }
+
+    #[test]
+    fn harness_tax_accumulator_computes_exact_shares_and_multiplier() {
+        use thesmos_contracts::HarnessTaxCallSampleV1;
+
+        let mut acc = HarnessTaxAccumulator::new();
+        acc.record_call(&HarnessTaxCallSampleV1 {
+            call_index: 1,
+            prefix_instructions_tokens: 1_000,
+            used_tool_schema_tokens: 250,
+            unused_tool_schema_tokens: 1_750,
+            accumulated_tool_output_tokens: 1_500,
+            new_output_tokens: 500,
+            subagent_overhead_tokens: 0,
+        });
+        acc.record_call(&HarnessTaxCallSampleV1 {
+            call_index: 2,
+            prefix_instructions_tokens: 1_000,
+            used_tool_schema_tokens: 250,
+            unused_tool_schema_tokens: 1_250,
+            accumulated_tool_output_tokens: 1_500,
+            new_output_tokens: 1_000,
+            subagent_overhead_tokens: 0,
+        });
+        let r = acc.report();
+        assert_eq!((r.total_calls, r.total_tokens), (2, 10_000));
+        assert!((r.unused_schema_share - 0.30).abs() < 1e-12);
+        assert!((r.rebilled_output_share - 0.30).abs() < 1e-12);
+        assert!((r.prefix_overhead_share - 0.20).abs() < 1e-12);
+        assert!((r.harness_tax_multiplier - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn c17_c18_c19_lease_epoch_fencing_hierarchy_and_martingale_wal_continuity() {
+        let wal = temp_wal_path("c17-c19");
+        let saved_wealth;
+        let saved_step;
+        {
+            let mut mgr = BudgetPoolManager::open_or_create(&wal).expect("open");
+            mgr.create_pool(
+                PoolConfig {
+                    pool_id: "root".to_string(),
+                    parent_pool_id: None,
+                    cap_microusd: 1_000,
+                    cap_calls: 2,
+                    cap_tokens: 1_000,
+                    can_report_cost: true,
+                    initial_trust_tier: TrustTier::L2FinalGate,
+                    outward_or_money_or_zone_c: false,
+                    p0: 0.01,
+                    alpha: 0.01,
+                },
+                100,
+            )
+            .expect("root");
+            mgr.create_pool(
+                PoolConfig {
+                    pool_id: "child".to_string(),
+                    parent_pool_id: Some("root".to_string()),
+                    cap_microusd: 1_000,
+                    cap_calls: 5,
+                    cap_tokens: 1_000,
+                    can_report_cost: true,
+                    initial_trust_tier: TrustTier::L2FinalGate,
+                    outward_or_money_or_zone_c: false,
+                    p0: 0.01,
+                    alpha: 0.01,
+                },
+                101,
+            )
+            .expect("child");
+
+            let lease = mgr.reserve("child", "l-fence", 100, 1, 10, 102).expect("reserve");
+            // C17: wrong lease_epoch MUST fail with LeaseFenced
+            assert!(matches!(
+                mgr.settle("l-fence", lease.lease_epoch + 99, 100, 1, 10, 103),
+                Err(BudgetError::LeaseFenced { .. })
+            ));
+            // Hierarchical ancestry check: settling 3 calls exceeds parent root cap_calls=2
+            assert!(matches!(
+                mgr.settle("l-fence", lease.lease_epoch, 100, 3, 10, 103),
+                Err(BudgetError::BudgetExhausted { .. })
+            ));
+            mgr.settle("l-fence", lease.lease_epoch, 100, 1, 10, 104)
+                .expect("valid settle");
+
+            // C18/C19: observe non-demoting violation and verify wealth/step survive WAL crash recovery
+            let out = mgr.observe_trust_outcome("child", true, 105).expect("observe");
+            assert!(!out.demoted);
+            let snap = mgr.pool("child").expect("child").martingale.snapshot();
+            saved_wealth = mgr.pool("child").expect("child").martingale.wealth();
+            saved_step = snap.step;
+            assert!(saved_wealth > 1.0);
+            assert_eq!(saved_step, 1);
+        }
+
+        let recovered = BudgetPoolManager::open_or_create(&wal).expect("reopen");
+        let child = recovered.pool("child").expect("child");
+        assert_eq!(child.martingale.snapshot().step, saved_step);
+        assert!((child.martingale.wealth() - saved_wealth).abs() < 1e-12);
+        let _ = std::fs::remove_file(&wal);
+    }
+
+    #[test]
+    fn fixlist_r12_plain13_plain16_subnormals_and_malformed_wal_replay_rejected() {
+        // Plain #16: subnormal p0 and alpha rejected
+        assert!(VilleMartingale::new(1e-309, 0.01, TrustTier::L1StageGated, false).is_err());
+        assert!(VilleMartingale::new(0.01, 1e-309, TrustTier::L1StageGated, false).is_err());
+        assert!(VilleMartingale::new(f64::NAN, 0.01, TrustTier::L1StageGated, false).is_err());
+
+        // R12 / Plain #13: duplicate InitPool or unknown Settle in WAL fails closed with WalCorrupted
+        let wal = temp_wal_path("r12-malformed");
+        {
+            let mut mgr = BudgetPoolManager::open_or_create(&wal).expect("open");
+            mgr.create_pool(
+                PoolConfig {
+                    pool_id: "root".to_string(),
+                    parent_pool_id: None,
+                    cap_microusd: 1_000,
+                    cap_calls: 2,
+                    cap_tokens: 1_000,
+                    can_report_cost: true,
+                    initial_trust_tier: TrustTier::L1StageGated,
+                    outward_or_money_or_zone_c: false,
+                    p0: 0.01,
+                    alpha: 0.01,
+                },
+                100,
+            )
+            .expect("root");
+        }
+        // Append a cryptographically valid-hash Settle for a non-existent lease
+        let raw = std::fs::read_to_string(&wal).expect("read wal");
+        let first: thesmos_contracts::BudgetLedgerEntryV1 =
+            serde_json::from_str(raw.trim()).expect("parse first");
+        let mut bogus = thesmos_contracts::BudgetLedgerEntryV1 {
+            schema_version: thesmos_contracts::SCHEMA_BUDGET_LEDGER_V1.to_string(),
+            seq: 2,
+            pool_id: "root".to_string(),
+            parent_pool_id: None,
+            lease_id: "ghost-lease".to_string(),
+            lease_epoch: 1,
+            op: thesmos_contracts::BudgetOpV1::Settle,
+            amount_microusd: 10,
+            calls: 1,
+            tokens: 10,
+            trust_tier_after: None,
+            martingale_wealth: None,
+            init_config: None,
+            martingale_state: None,
+            prev_hash_blake3: first.entry_hash_blake3,
+            entry_hash_blake3: String::new(),
+            timestamp_unix: 101,
+        };
+        bogus.entry_hash_blake3 = bogus.compute_hash_hex();
+        let line = thesmos_contracts::to_canonical_json(&bogus).expect("json");
+        let mut f = OpenOptions::new().append(true).open(&wal).expect("open");
+        writeln!(f, "{line}").expect("write");
+        assert!(matches!(
+            BudgetPoolManager::open_or_create(&wal),
+            Err(BudgetError::WalCorrupted { seq: 2, .. })
+        ));
+        let _ = std::fs::remove_file(&wal);
+        let _ = std::fs::remove_file(wal.with_extension("lock"));
     }
 }

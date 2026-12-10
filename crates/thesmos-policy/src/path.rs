@@ -2,6 +2,8 @@
 
 use crate::error::PolicyError;
 
+pub const MAX_PATH_BYTES: usize = 4096;
+
 /// Canonicalized raw-byte POSIX path proven free of NUL, control chars, `.`, `..`, and symlink escape markers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CanonicalPosixPath {
@@ -10,10 +12,16 @@ pub struct CanonicalPosixPath {
 
 impl CanonicalPosixPath {
     /// Parses and validates a raw-byte POSIX path fail-closed.
-    /// Rejects relative paths, NUL/control bytes, `.` / `..` segments, and symlink escape prefixes.
+    /// Rejects relative paths, oversized paths (> 4096 B), NUL/control bytes, `.` / `..` segments, and symlink escape prefixes.
     pub fn parse_raw(raw: &[u8]) -> Result<Self, PolicyError> {
         if raw.is_empty() {
             return Err(PolicyError::InvalidPath);
+        }
+        if raw.len() > MAX_PATH_BYTES {
+            return Err(PolicyError::PathTooLong {
+                len: raw.len(),
+                max: MAX_PATH_BYTES,
+            });
         }
         if raw.starts_with(b"symlink://") || raw.starts_with(b"file://") {
             return Err(PolicyError::SymlinkEscapeRejected);
@@ -76,33 +84,92 @@ impl CanonicalPosixPath {
     }
 }
 
-/// Deterministic, linear-time raw-byte glob matcher supporting `*` wildcards (zero regex crate, zero ReDoS).
+/// Deterministic worst-case `O(N + M)` raw-byte glob matcher supporting `*` wildcards.
+/// Splits pattern on `*`, enforces anchored prefix/suffix, and matches middle literal segments
+/// greedily left-to-right via KMP (zero quadratic backtracking, zero regex crate).
 pub fn glob_match_bytes(pattern: &[u8], text: &[u8]) -> bool {
-    let mut p_idx = 0usize;
-    let mut t_idx = 0usize;
-    let mut star_idx: Option<usize> = None;
-    let mut match_idx = 0usize;
+    let Some(first_star) = pattern.iter().position(|&b| b == b'*') else {
+        return pattern == text;
+    };
 
-    while t_idx < text.len() {
-        if p_idx < pattern.len() && pattern[p_idx] == text[t_idx] {
-            p_idx += 1;
-            t_idx += 1;
-        } else if p_idx < pattern.len() && pattern[p_idx] == b'*' {
-            star_idx = Some(p_idx);
-            match_idx = t_idx;
-            p_idx += 1;
-        } else if let Some(star) = star_idx {
-            p_idx = star + 1;
-            match_idx += 1;
-            t_idx = match_idx;
-        } else {
-            return false;
+    let prefix = &pattern[..first_star];
+    if !text.starts_with(prefix) {
+        return false;
+    }
+    let mut cursor = prefix.len();
+
+    let last_star = pattern
+        .iter()
+        .rposition(|&b| b == b'*')
+        .unwrap_or(first_star);
+    let suffix = &pattern[last_star + 1..];
+    if text.len() < cursor + suffix.len() {
+        return false;
+    }
+    let end = text.len() - suffix.len();
+    if &text[end..] != suffix {
+        return false;
+    }
+
+    if first_star == last_star {
+        return true;
+    }
+
+    for seg in pattern[first_star + 1..last_star].split(|&b| b == b'*') {
+        if seg.is_empty() {
+            continue;
+        }
+        match kmp_find(&text[cursor..end], seg) {
+            Some(pos) => cursor += pos + seg.len(),
+            None => return false,
         }
     }
 
-    while p_idx < pattern.len() && pattern[p_idx] == b'*' {
-        p_idx += 1;
+    true
+}
+
+fn kmp_find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    if needle.len() == 1 {
+        let b = needle[0];
+        return haystack.iter().position(|&x| x == b);
     }
 
-    p_idx == pattern.len()
+    let mut lps = vec![0usize; needle.len()];
+    let mut len = 0usize;
+    let mut i = 1usize;
+    while i < needle.len() {
+        if needle[i] == needle[len] {
+            len += 1;
+            lps[i] = len;
+            i += 1;
+        } else if len > 0 {
+            len = lps[len - 1];
+        } else {
+            lps[i] = 0;
+            i += 1;
+        }
+    }
+
+    let mut hi = 0usize;
+    let mut ni = 0usize;
+    while hi < haystack.len() {
+        if haystack[hi] == needle[ni] {
+            hi += 1;
+            ni += 1;
+            if ni == needle.len() {
+                return Some(hi - ni);
+            }
+        } else if ni > 0 {
+            ni = lps[ni - 1];
+        } else {
+            hi += 1;
+        }
+    }
+    None
 }

@@ -5,6 +5,7 @@ use thesmos_attest::AttestError;
 use thesmos_budget::BudgetError;
 use thesmos_contracts::ContractError;
 use thesmos_policy::PolicyError;
+use thesmos_sandbox::SandboxError;
 
 #[derive(Debug, Error)]
 pub enum MediatorError {
@@ -20,6 +21,9 @@ pub enum MediatorError {
     #[error("attestation error: {0}")]
     Attest(#[from] AttestError),
 
+    #[error("sandbox error: {0}")]
+    Sandbox(#[from] SandboxError),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -31,4 +35,7 @@ pub enum MediatorError {
 
     #[error("empty command rejected")]
     EmptyCommand,
+
+    #[error("untrusted AF_UNIX peer rejected (pid={pid}, uid={uid})")]
+    UntrustedPeer { pid: i32, uid: u32 },
 }

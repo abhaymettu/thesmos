@@ -72,23 +72,32 @@ pub fn cosign_event_2of2(
     Ok(())
 }
 
-/// Verifies all attached witness signatures and enforces 2-of-2 distinct valid witnesses.
-/// When `trusted_pubkeys_hex` is `Some`, every witness key must belong to that allowlist.
+/// Verifies all attached witness signatures and enforces 2-of-2 distinct valid witnesses
+/// from an explicit trust root (`trusted_pubkeys_hex` MUST contain at least 2 distinct keys).
+/// Deduplicates witnesses by decoded `[u8; 32]` key bytes to close hex-case bypasses (R4).
 pub fn verify_2of2_witnesses(
     event: &AttestationEventV1,
     trusted_pubkeys_hex: Option<&BTreeSet<String>>,
 ) -> Result<(), AttestError> {
+    let raw_allowed = trusted_pubkeys_hex.ok_or(AttestError::TrustRootRequired { seq: event.seq })?;
+    let mut allowed_bytes: BTreeSet<[u8; 32]> = BTreeSet::new();
+    for pk_hex in raw_allowed {
+        allowed_bytes.insert(decode_pubkey_bytes(pk_hex)?);
+    }
+    if allowed_bytes.len() < 2 {
+        return Err(AttestError::TrustRootRequired { seq: event.seq });
+    }
+
     let payload = event.signing_payload();
-    let mut valid_keys = BTreeSet::new();
+    let mut valid_keys: BTreeSet<[u8; 32]> = BTreeSet::new();
 
     for ws in &event.witness_signatures {
-        if let Some(allowed) = trusted_pubkeys_hex
-            && !allowed.contains(&ws.pubkey_hex)
-        {
+        let pk_bytes = decode_pubkey_bytes(&ws.pubkey_hex)?;
+        if !allowed_bytes.contains(&pk_bytes) {
             return Err(AttestError::UntrustedWitness(ws.witness_id.clone()));
         }
         verify_single_witness_sig(&payload, ws)?;
-        valid_keys.insert(ws.pubkey_hex.clone());
+        valid_keys.insert(pk_bytes);
     }
 
     if valid_keys.len() < 2 {
@@ -98,6 +107,11 @@ pub fn verify_2of2_witnesses(
         });
     }
     Ok(())
+}
+
+pub fn decode_pubkey_bytes(pubkey_hex: &str) -> Result<[u8; 32], AttestError> {
+    let pk_bytes = hex_to_bytes(pubkey_hex)?;
+    pk_bytes.try_into().map_err(|_| AttestError::InvalidPublicKey)
 }
 
 pub fn verify_single_witness_sig(

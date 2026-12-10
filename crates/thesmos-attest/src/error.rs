@@ -23,6 +23,9 @@ pub enum AttestError {
     #[error("untrusted witness key '{0}'")]
     UntrustedWitness(String),
 
+    #[error("trusted witness keyset (>= 2 distinct pubkeys) required to verify commit boundary at seq {seq}")]
+    TrustRootRequired { seq: u64 },
+
     #[error("ledger chain tampered at seq {seq}: {detail}")]
     LedgerTampered { seq: u64, detail: String },
 

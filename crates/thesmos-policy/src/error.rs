@@ -11,6 +11,9 @@ pub enum PolicyError {
     #[error("path rejected: empty or non-absolute")]
     InvalidPath,
 
+    #[error("path rejected: length {len} exceeds maximum {max} bytes")]
+    PathTooLong { len: usize, max: usize },
+
     #[error("path rejected: embedded NUL or control byte")]
     InvalidRawByte,
 
@@ -31,4 +34,20 @@ pub enum PolicyError {
 
     #[error("hook runtime key conflict on '{key}'")]
     KeyConflict { key: String },
+
+    #[error("grant store io error: {0}")]
+    Io(String),
+
+    #[error("grant store corrupted at seq {seq}: {detail}")]
+    GrantStoreCorrupted { seq: u64, detail: String },
+
+    #[error("capability grant '{grant_id}' exhausted ({used}/{max_uses})")]
+    GrantExhausted {
+        grant_id: String,
+        used: u32,
+        max_uses: u32,
+    },
+
+    #[error("invalid grant signature: {0}")]
+    GrantSignatureInvalid(String),
 }

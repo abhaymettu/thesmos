@@ -13,7 +13,10 @@ use thesmos_contracts::{
 
 use crate::error::AttestError;
 use crate::merkle::{compute_merkle_root_hex, merkle_leaf_hash};
-use crate::witness::{WitnessKeypair, cosign_event_2of2, verify_2of2_witnesses, verify_single_witness_sig};
+use crate::witness::{
+    WitnessKeypair, cosign_event_2of2, decode_pubkey_bytes, verify_2of2_witnesses,
+    verify_single_witness_sig,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LedgerVerificationReport {
@@ -34,6 +37,13 @@ pub struct AttestationLedger {
 
 impl AttestationLedger {
     pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self, AttestError> {
+        Self::open_or_create_with_trusted_witnesses(path, None)
+    }
+
+    pub fn open_or_create_with_trusted_witnesses(
+        path: impl AsRef<Path>,
+        trusted_witnesses: Option<&BTreeSet<String>>,
+    ) -> Result<Self, AttestError> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -47,7 +57,7 @@ impl AttestationLedger {
         };
         if path.exists() {
             let loaded = read_events_from_file(&path)?;
-            verify_event_chain(&loaded, None)?;
+            verify_event_chain(&loaded, trusted_witnesses)?;
             for ev in &loaded {
                 ledger.leaf_hashes.push(event_merkle_leaf(ev));
             }
@@ -150,6 +160,14 @@ impl AttestationLedger {
     }
 
     fn persist_event(&mut self, event: AttestationEventV1) -> Result<(), AttestError> {
+        let lock_path = self.path.with_extension("lock");
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock_file.lock()?;
+
         let line = to_canonical_json(&event)?;
         let mut file = OpenOptions::new()
             .create(true)
@@ -157,6 +175,7 @@ impl AttestationLedger {
             .open(&self.path)?;
         writeln!(file, "{line}")?;
         file.sync_all()?;
+        drop(lock_file);
 
         self.leaf_hashes.push(event_merkle_leaf(&event));
         self.events.push(event);
@@ -220,7 +239,23 @@ pub fn verify_event_chain(
             commit_boundaries_verified += 1;
         } else if !ev.witness_signatures.is_empty() {
             let payload = ev.signing_payload();
+            let allowed_bytes: Option<BTreeSet<[u8; 32]>> = match trusted_witnesses {
+                Some(keys) => {
+                    let mut set = BTreeSet::new();
+                    for k in keys {
+                        set.insert(decode_pubkey_bytes(k)?);
+                    }
+                    Some(set)
+                }
+                None => None,
+            };
             for ws in &ev.witness_signatures {
+                if let Some(ref allowed) = allowed_bytes {
+                    let pk = decode_pubkey_bytes(&ws.pubkey_hex)?;
+                    if !allowed.contains(&pk) {
+                        return Err(AttestError::UntrustedWitness(ws.witness_id.clone()));
+                    }
+                }
                 verify_single_witness_sig(&payload, ws)?;
             }
         }
