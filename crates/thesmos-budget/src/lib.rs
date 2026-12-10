@@ -7,7 +7,7 @@ pub mod telemetry;
 
 pub use error::BudgetError;
 pub use martingale::{MartingaleStepOutcome, VilleMartingale};
-pub use pool::{ActiveLease, BudgetPoolManager, PoolConfig, PoolState};
+pub use pool::{ActiveLease, BudgetPoolManager, MeteredSettlementProof, PoolConfig, PoolState};
 pub use telemetry::{HarnessTaxAccumulator, SCHEMA_HARNESS_TAX_REPORT_V1};
 
 #[cfg(test)]
@@ -114,9 +114,28 @@ mod tests {
             let exhaust = mgr.reserve("root", "lease-2", 600_000, 1, 10_000, 102);
             assert!(matches!(exhaust, Err(BudgetError::BudgetExhausted { .. })));
 
-            // Settle lease-1
-            mgr.settle("lease-1", lease.lease_epoch, 550_000, 1, 9_000, 103)
-                .expect("settle");
+            // Unattested downward settlement must fail closed; mediator-signed proof permits verified partial actuals.
+            assert!(matches!(
+                mgr.settle("lease-1", lease.lease_epoch, 550_000, 1, 9_000, 103),
+                Err(BudgetError::UnverifiedDownwardSettlement {
+                    dimension: "microusd",
+                    ..
+                })
+            ));
+            let meter_key = SigningKey::from_bytes(&[42u8; 32]);
+            let meter_pub = meter_key.verifying_key().to_bytes();
+            let mut proof = MeteredSettlementProof {
+                lease_id: "lease-1".to_string(),
+                lease_epoch: lease.lease_epoch,
+                actual_microusd: 550_000,
+                actual_calls: 1,
+                actual_tokens: 9_000,
+                signature_hex: String::new(),
+            };
+            let sig = meter_key.sign(&proof.signing_bytes());
+            proof.signature_hex = bytes_to_hex(&sig.to_bytes());
+            mgr.settle_with_meter_proof(&proof, &meter_pub, 103)
+                .expect("verified metered settle");
 
             // Simulate torn partial trailing write (crash mid-append)
             let mut f = OpenOptions::new().append(true).open(&wal).expect("append");
@@ -789,5 +808,224 @@ mod tests {
         assert_eq!(reopened.pool("worker").expect("worker").reserved_calls, 1);
         let _ = std::fs::remove_file(&race_wal);
         let _ = std::fs::remove_file(format!("{}.lock", race_wal.display()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devin_r2_n1_budget_lock_symlink_flip_storm() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let n1_dir = std::env::temp_dir().join(format!("thesmos-budget-r2-n1-{nanos}"));
+        std::fs::create_dir_all(&n1_dir).expect("mkdir n1");
+        let n1_wal = n1_dir.join("budget.wal");
+        {
+            let mut init = BudgetPoolManager::open_or_create(&n1_wal).expect("init open");
+            let mut cfg = simple_pool_config("worker");
+            cfg.cap_calls = 1;
+            init.create_pool(cfg, 100).expect("create pool");
+        }
+        let target_a = n1_dir.join("lock-target-a");
+        let target_b = n1_dir.join("lock-target-b");
+        std::fs::write(&target_a, b"").expect("target_a");
+        std::fs::write(&target_b, b"").expect("target_b");
+        let lock_path = n1_dir.join("budget.wal.lock");
+        let flip_tmp = n1_dir.join("budget.wal.lock.flip-tmp");
+        symlink(&target_a, &lock_path).expect("initial lock symlink");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let flips = Arc::new(AtomicU64::new(0));
+        let stop_c = Arc::clone(&stop);
+        let flips_c = Arc::clone(&flips);
+        let ta_c = target_a.clone();
+        let tb_c = target_b.clone();
+        let lp_c = lock_path.clone();
+        let ft_c = flip_tmp.clone();
+        let flipper = thread::spawn(move || {
+            let mut toggle = false;
+            while !stop_c.load(Ordering::Relaxed) || flips_c.load(Ordering::Relaxed) < 500 {
+                let target = if toggle { &tb_c } else { &ta_c };
+                let _ = std::fs::remove_file(&ft_c);
+                if symlink(target, &ft_c).is_ok() && std::fs::rename(&ft_c, &lp_c).is_ok() {
+                    flips_c.fetch_add(1, Ordering::Relaxed);
+                    toggle = !toggle;
+                }
+            }
+        });
+
+        let workers = 32usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+        for i in 0..workers {
+            let wal = n1_wal.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let mut mgr = BudgetPoolManager::open_or_create(&wal).expect("worker open");
+                bar.wait();
+                mgr.reserve("worker", &format!("r2-lease-{i}"), 10, 1, 10, 101)
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut exhausted_count = 0usize;
+        for h in handles {
+            match h.join().expect("join") {
+                Ok(lease) => {
+                    assert_eq!(lease.lease_epoch, 1);
+                    ok_count += 1;
+                }
+                Err(BudgetError::BudgetExhausted { .. }) => exhausted_count += 1,
+                Err(other) => panic!("N1 unexpected error under .lock symlink flipping: {other}"),
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        flipper.join().expect("join flipper");
+        assert!(
+            flips.load(Ordering::Relaxed) >= 500,
+            "expected >= 500 lock symlink flips"
+        );
+        assert_eq!(ok_count, 1, "N1 must allow strictly 1 reservation");
+        assert_eq!(exhausted_count, workers - 1);
+        let reopened = BudgetPoolManager::open_or_create(&n1_wal).expect("clean reopen");
+        assert_eq!(reopened.last_seq(), 2);
+        assert_eq!(reopened.pool("worker").expect("worker").reserved_calls, 1);
+        let _ = std::fs::remove_dir_all(&n1_dir);
+    }
+
+    #[test]
+    fn devin_r2_n2_unverified_downward_and_zero_settle_rejected() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let n2_dir = std::env::temp_dir().join(format!("thesmos-budget-r2-n2-{nanos}"));
+        std::fs::create_dir_all(&n2_dir).expect("mkdir n2");
+        let n2_wal = n2_dir.join("budget.wal");
+        let mut mgr = BudgetPoolManager::open_or_create(&n2_wal).expect("open n2");
+        let mut cfg = simple_pool_config("zpool");
+        cfg.cap_microusd = 100;
+        cfg.cap_calls = 10;
+        cfg.cap_tokens = 50;
+        mgr.create_pool(cfg, 100).expect("create zpool");
+        let lease = mgr.reserve("zpool", "z0", 100, 1, 50, 101).expect("reserve z0");
+        assert!(matches!(
+            mgr.settle("z0", lease.lease_epoch, 0, 1, 50, 102),
+            Err(BudgetError::UnverifiedDownwardSettlement {
+                dimension: "microusd",
+                ..
+            })
+        ));
+        assert!(matches!(
+            mgr.settle("z0", lease.lease_epoch, 100, 0, 50, 102),
+            Err(BudgetError::UnverifiedDownwardSettlement {
+                dimension: "calls",
+                ..
+            })
+        ));
+        assert!(matches!(
+            mgr.settle("z0", lease.lease_epoch, 100, 1, 0, 102),
+            Err(BudgetError::UnverifiedDownwardSettlement {
+                dimension: "tokens",
+                ..
+            })
+        ));
+
+        let trusted_meter = SigningKey::from_bytes(&[88u8; 32]);
+        let wrong_meter = SigningKey::from_bytes(&[89u8; 32]);
+        let mut forged_proof = MeteredSettlementProof {
+            lease_id: "z0".to_string(),
+            lease_epoch: lease.lease_epoch,
+            actual_microusd: 0,
+            actual_calls: 1,
+            actual_tokens: 0,
+            signature_hex: String::new(),
+        };
+        let bad_sig = wrong_meter.sign(&forged_proof.signing_bytes());
+        forged_proof.signature_hex = bytes_to_hex(&bad_sig.to_bytes());
+        assert!(matches!(
+            mgr.settle_with_meter_proof(&forged_proof, &trusted_meter.verifying_key().to_bytes(), 102),
+            Err(BudgetError::InvalidMeterProof(_))
+        ));
+        assert!(matches!(
+            mgr.reserve("zpool", "z1", 1, 1, 1, 103),
+            Err(BudgetError::BudgetExhausted { .. })
+        ));
+        let _ = std::fs::remove_dir_all(&n2_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devin_r2_n3_tmp_and_wal_symlink_attacks() {
+        use std::os::unix::fs::symlink;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let root_dir = std::env::temp_dir().join(format!("thesmos-budget-r2-n3-{nanos}"));
+        let n3a_dir = root_dir.join("n3a");
+        std::fs::create_dir_all(&n3a_dir).expect("mkdir n3a");
+        let n3a_wal = n3a_dir.join("budget.wal");
+        let victim_a = n3a_dir.join("victim-sentinel.txt");
+        let sentinel = "IMPORTANT_VICTIM_SENTINEL_7321\n".repeat(8);
+        std::fs::write(&victim_a, &sentinel).expect("write victim");
+        {
+            let mut m = BudgetPoolManager::open_or_create(&n3a_wal).expect("init n3a");
+            m.create_pool(simple_pool_config("vp"), 100).expect("pool");
+        }
+        {
+            let mut f = OpenOptions::new().append(true).open(&n3a_wal).expect("open torn");
+            write!(f, "{{\"schema_version\":\"budget_ledger.v1\",\"seq\":").expect("write torn");
+        }
+        symlink(&victim_a, n3a_dir.join("budget.wal.tmp")).expect("symlink .tmp -> victim");
+        let mut recovered = BudgetPoolManager::open_or_create(&n3a_wal).expect("recover n3a");
+        recovered
+            .reserve("vp", "after-recovery", 10, 1, 10, 105)
+            .expect("reserve after safe recovery");
+        assert_eq!(
+            std::fs::read_to_string(&victim_a).expect("read victim a"),
+            sentinel,
+            "N3a victim sentinel must remain 100% untouched"
+        );
+        assert!(
+            !std::fs::symlink_metadata(&n3a_wal)
+                .expect("lstat wal")
+                .file_type()
+                .is_symlink(),
+            "N3a WAL must remain a regular file, never a symlink"
+        );
+
+        let n3b_dir = root_dir.join("n3b");
+        std::fs::create_dir_all(&n3b_dir).expect("mkdir n3b");
+        let victim_b = n3b_dir.join("victim-wal.txt");
+        std::fs::write(&victim_b, &sentinel).expect("write victim b");
+        let symlink_wal = n3b_dir.join("budget.wal");
+        symlink(&victim_b, &symlink_wal).expect("symlink wal -> victim");
+        symlink(&victim_b, n3b_dir.join("budget.wal.tmp")).expect("symlink tmp -> victim");
+        let sym_open = BudgetPoolManager::open_or_create(&symlink_wal);
+        assert!(
+            matches!(sym_open, Err(BudgetError::Io(_))),
+            "N3b symlinked WAL must fail closed, got {sym_open:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&victim_b).expect("read victim b"),
+            sentinel,
+            "N3b victim file must remain 100% untouched"
+        );
+
+        let dangling_target = n3b_dir.join("should-not-exist.txt");
+        let dangling_wal = n3b_dir.join("dangling.wal");
+        symlink(&dangling_target, &dangling_wal).expect("dangling symlink");
+        assert!(matches!(
+            BudgetPoolManager::open_or_create(&dangling_wal),
+            Err(BudgetError::Io(_))
+        ));
+        assert!(!dangling_target.exists());
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

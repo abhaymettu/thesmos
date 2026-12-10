@@ -471,4 +471,103 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}.lock", path.display()));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn devin_r2_n1_attestation_ledger_lock_symlink_flip_and_symlink_state_rejected() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("thesmos-attest-r2-n1-{nanos}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("ledger.jsonl");
+        let lock_path = dir.join("ledger.jsonl.lock");
+        let flip_tmp = dir.join("ledger.jsonl.lock.flip-tmp");
+        let target_a = dir.join("lock-a");
+        let target_b = dir.join("lock-b");
+        std::fs::write(&target_a, b"").expect("target a");
+        std::fs::write(&target_b, b"").expect("target b");
+        symlink(&target_a, &lock_path).expect("initial lock symlink");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let flips = Arc::new(AtomicU64::new(0));
+        let stop_c = Arc::clone(&stop);
+        let flips_c = Arc::clone(&flips);
+        let ta_c = target_a.clone();
+        let tb_c = target_b.clone();
+        let lp_c = lock_path.clone();
+        let ft_c = flip_tmp.clone();
+        let flipper = thread::spawn(move || {
+            let mut toggle = false;
+            while !stop_c.load(Ordering::Relaxed) || flips_c.load(Ordering::Relaxed) < 500 {
+                let target = if toggle { &tb_c } else { &ta_c };
+                let _ = std::fs::remove_file(&ft_c);
+                if symlink(target, &ft_c).is_ok() && std::fs::rename(&ft_c, &lp_c).is_ok() {
+                    flips_c.fetch_add(1, Ordering::Relaxed);
+                    toggle = !toggle;
+                }
+            }
+        });
+
+        let workers = 24usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+        for idx in 0..workers {
+            let p = path.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let mut ledger = AttestationLedger::open_or_create(&p).expect("open ledger");
+                bar.wait();
+                ledger
+                    .append_event(
+                        AttestationKindV1::PolicyDecision,
+                        format!("n1-claim-{idx}"),
+                        blake3_hex(format!("payload-{idx}").as_bytes()),
+                        1,
+                        200 + idx as u64,
+                    )
+                    .expect("append event")
+                    .seq
+            }));
+        }
+        let mut seqs: Vec<u64> = handles
+            .into_iter()
+            .map(|h| h.join().expect("join writer"))
+            .collect();
+        stop.store(true, Ordering::Relaxed);
+        flipper.join().expect("join flipper");
+
+        seqs.sort_unstable();
+        assert_eq!(seqs, (1..=workers as u64).collect::<Vec<_>>());
+        assert!(flips.load(Ordering::Relaxed) >= 500);
+        let report = verify_ledger_file(&path, None).expect("verify ledger");
+        assert!(report.valid);
+        assert_eq!(report.event_count, workers);
+
+        // Symlinked ledger path must fail closed on both open and verify without touching target.
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "VICTIM_LEDGER_SENTINEL").expect("write victim");
+        let sym_ledger = dir.join("sym-ledger.jsonl");
+        symlink(&victim, &sym_ledger).expect("symlink ledger");
+        assert!(matches!(
+            AttestationLedger::open_or_create(&sym_ledger),
+            Err(AttestError::Io(_))
+        ));
+        assert!(matches!(
+            verify_ledger_file(&sym_ledger, None),
+            Err(AttestError::Io(_))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("read victim"),
+            "VICTIM_LEDGER_SENTINEL"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

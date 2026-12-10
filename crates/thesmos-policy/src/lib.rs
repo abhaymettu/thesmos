@@ -514,6 +514,18 @@ mod tests {
         let _ = std::fs::remove_file(&store_path);
     }
 
+    fn median_glob_mismatch_us(pat: &[u8], text: &[u8]) -> u128 {
+        assert!(!glob_match_bytes(pat, text));
+        let mut samples = [0u128; 5];
+        for slot in &mut samples {
+            let t0 = std::time::Instant::now();
+            assert!(!glob_match_bytes(pat, text));
+            *slot = t0.elapsed().as_micros();
+        }
+        samples.sort_unstable();
+        samples[2]
+    }
+
     #[test]
     fn m1_path_length_cap_and_linear_time_glob_stress() {
         let too_long = format!("/{}", "a".repeat(MAX_PATH_BYTES));
@@ -525,26 +537,21 @@ mod tests {
         let at_limit = format!("/{}", "a".repeat(MAX_PATH_BYTES - 1));
         assert!(CanonicalPosixPath::parse_raw(at_limit.as_bytes()).is_ok());
 
-        // Classic backtracking trap: 100,000 'a's against "*a*a*...*a*b" and "*aaa...ab*"
+        // Classic backtracking trap: 100,000 'a's against "*a*a*...*a*b" and "*aaa...ab*".
+        // Use 1 warmup + median of 5 samples so a single OS scheduling hiccup under host load does not flake.
         let text = vec![b'a'; 100_000];
         let pat_many_stars = format!("{}b", "*a".repeat(200));
-        let t0 = std::time::Instant::now();
-        assert!(!glob_match_bytes(pat_many_stars.as_bytes(), &text));
-        let dt_many = t0.elapsed();
+        let median_many_us = median_glob_mismatch_us(pat_many_stars.as_bytes(), &text);
         assert!(
-            dt_many.as_micros() < 500,
-            "glob_match_bytes took {}us on 100k input with 200 stars (ceiling 500us)",
-            dt_many.as_micros()
+            median_many_us < 500,
+            "glob_match_bytes median {median_many_us}us on 100k input with 200 stars (ceiling 500us)"
         );
 
         let pat_mid = format!("*{}b*", "a".repeat(100));
-        let t1 = std::time::Instant::now();
-        assert!(!glob_match_bytes(pat_mid.as_bytes(), &text));
-        let dt_mid = t1.elapsed();
+        let median_mid_us = median_glob_mismatch_us(pat_mid.as_bytes(), &text);
         assert!(
-            dt_mid.as_micros() < 5_000,
-            "KMP linear glob took {}us on 100k input",
-            dt_mid.as_micros()
+            median_mid_us < 5_000,
+            "KMP linear glob median {median_mid_us}us on 100k input (ceiling 5000us)"
         );
 
         // Positive multi-segment matches
@@ -852,6 +859,151 @@ mod tests {
         assert_eq!(exhausted_denies, workers - 1);
         let reopened = GrantUsageStore::open_or_create(&store_path).expect("clean reopen");
         assert_eq!(reopened.used_count("g-concurrent-once"), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn devin_r2_n1_grant_store_lock_symlink_flip_and_symlink_state_rejected() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+        use thesmos_contracts::{SCHEMA_CAPABILITY_GRANT_V1, bytes_to_hex};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("thesmos-policy-r2-n1-{nanos}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store_path = dir.join("usage.jsonl");
+        let lock_path = dir.join("usage.jsonl.lock");
+        let flip_tmp = dir.join("usage.jsonl.lock.flip-tmp");
+        let target_a = dir.join("lock-a");
+        let target_b = dir.join("lock-b");
+        std::fs::write(&target_a, b"").expect("target a");
+        std::fs::write(&target_b, b"").expect("target b");
+        symlink(&target_a, &lock_path).expect("initial lock symlink");
+
+        let key = SigningKey::from_bytes(&[23u8; 32]);
+        let pk_hex = bytes_to_hex(&key.verifying_key().to_bytes());
+        let mut bundle = standard_bundle();
+        bundle.rules[0].action_pattern = "proc.exec".to_string();
+        bundle.rules[0].require_grant = true;
+        bundle.trusted_grant_issuers.insert(pk_hex.clone());
+        let ir = Arc::new(PolicyIr::compile(bundle).expect("compile"));
+
+        let mut single_grant = CapabilityGrantV1 {
+            schema_version: SCHEMA_CAPABILITY_GRANT_V1.to_string(),
+            grant_id: "g-n1-once".to_string(),
+            parent_grant_id: None,
+            issuer: "human".to_string(),
+            subject: "agent:builder".to_string(),
+            allowed_actions: vec!["proc.exec".to_string()],
+            allowed_path_prefixes: vec!["/workspace".to_string()],
+            max_sensitivity: SensitivityZone::ZoneB,
+            max_trust_tier: TrustTier::L2FinalGate,
+            outward_allowed: false,
+            money_allowed: false,
+            max_uses: 1,
+            expires_at_unix: 2_500_000_000,
+            signature_hex: None,
+            issuer_pubkey_hex: Some(pk_hex),
+        };
+        let sig = key.sign(&single_grant.signing_bytes());
+        single_grant.signature_hex = Some(bytes_to_hex(&sig.to_bytes()));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let flips = Arc::new(AtomicU64::new(0));
+        let stop_c = Arc::clone(&stop);
+        let flips_c = Arc::clone(&flips);
+        let ta_c = target_a.clone();
+        let tb_c = target_b.clone();
+        let lp_c = lock_path.clone();
+        let ft_c = flip_tmp.clone();
+        let flipper = thread::spawn(move || {
+            let mut toggle = false;
+            while !stop_c.load(Ordering::Relaxed) || flips_c.load(Ordering::Relaxed) < 500 {
+                let target = if toggle { &tb_c } else { &ta_c };
+                let _ = std::fs::remove_file(&ft_c);
+                if symlink(target, &ft_c).is_ok() && std::fs::rename(&ft_c, &lp_c).is_ok() {
+                    flips_c.fetch_add(1, Ordering::Relaxed);
+                    toggle = !toggle;
+                }
+            }
+        });
+
+        let workers = 24usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+        for idx in 0..workers {
+            let ir_c = Arc::clone(&ir);
+            let bar = Arc::clone(&barrier);
+            let path = store_path.clone();
+            let g = single_grant.clone();
+            handles.push(thread::spawn(move || {
+                let mut store = GrantUsageStore::open_or_create(&path).expect("open store");
+                bar.wait();
+                ir_c.evaluate_with_grants(
+                    &ActionRequest {
+                        request_id: format!("n1-race-{idx}"),
+                        event: "PreToolUse".to_string(),
+                        principal: "agent:builder".to_string(),
+                        action: "proc.exec".to_string(),
+                        resource: "/workspace/build.sh".to_string(),
+                        trust_tier: TrustTier::L2FinalGate,
+                        sensitivity: SensitivityZone::ZoneA,
+                        symlink_escape_marker: false,
+                        grant: Some(g),
+                        now_unix: 0,
+                    },
+                    None,
+                    Some(&mut store),
+                )
+            }));
+        }
+
+        let mut allows = 0usize;
+        let mut exhausted = 0usize;
+        for h in handles {
+            let rcpt = h.join().expect("join");
+            match rcpt.decision {
+                DecisionOutcome::Allow => allows += 1,
+                DecisionOutcome::Deny => {
+                    assert!(rcpt.reason.contains("exhausted"), "got: {}", rcpt.reason);
+                    exhausted += 1;
+                }
+                other => panic!("unexpected decision {other:?}"),
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        flipper.join().expect("join flipper");
+        assert!(flips.load(Ordering::Relaxed) >= 500);
+        assert_eq!(allows, 1, "N1 grant store must allow strictly 1 use");
+        assert_eq!(exhausted, workers - 1);
+        assert_eq!(
+            GrantUsageStore::open_or_create(&store_path)
+                .expect("reopen")
+                .used_count("g-n1-once"),
+            1
+        );
+
+        // Symlinked usage store path must fail closed without touching victim.
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, "VICTIM_GRANT_SENTINEL").expect("write victim");
+        let sym_store = dir.join("sym-usage.jsonl");
+        symlink(&victim, &sym_store).expect("symlink store");
+        assert!(matches!(
+            GrantUsageStore::open_or_create(&sym_store),
+            Err(PolicyError::Io(_))
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("read victim"),
+            "VICTIM_GRANT_SENTINEL"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

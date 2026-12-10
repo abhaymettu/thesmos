@@ -531,3 +531,298 @@ fn cli_forged_expiry_zero_estimate_bypass_and_mediate_uid_pinning() {
         String::from_utf8_lossy(&srv_out.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn devin_r2_cli_n1_lock_symlink_flip_storm() {
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    let n1_dir = TempDir::new("r2-n1-cli");
+    let n1_wal = n1_dir.path().join("budget.wal");
+    assert!(
+        Command::new(thesmos_bin())
+            .args([
+                "budget",
+                "init",
+                "--wal",
+                &n1_wal.display().to_string(),
+                "--pool",
+                "worker",
+                "--cap-microusd",
+                "100",
+                "--cap-calls",
+                "1",
+                "--cap-tokens",
+                "100",
+            ])
+            .status()
+            .expect("init n1")
+            .success()
+    );
+    let ta = n1_dir.path().join("lock-a");
+    let tb = n1_dir.path().join("lock-b");
+    fs::write(&ta, b"").expect("ta");
+    fs::write(&tb, b"").expect("tb");
+    let lock_path = n1_dir.path().join("budget.wal.lock");
+    let flip_tmp = n1_dir.path().join("budget.wal.lock.flip-tmp");
+    symlink(&ta, &lock_path).expect("initial symlink");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let flips = Arc::new(AtomicU64::new(0));
+    let stop_c = Arc::clone(&stop);
+    let flips_c = Arc::clone(&flips);
+    let ta_c = ta.clone();
+    let tb_c = tb.clone();
+    let lp_c = lock_path.clone();
+    let ft_c = flip_tmp.clone();
+    let flipper = thread::spawn(move || {
+        let mut toggle = false;
+        while !stop_c.load(Ordering::Relaxed) {
+            let target = if toggle { &tb_c } else { &ta_c };
+            let _ = fs::remove_file(&ft_c);
+            if symlink(target, &ft_c).is_ok() && fs::rename(&ft_c, &lp_c).is_ok() {
+                flips_c.fetch_add(1, Ordering::Relaxed);
+                toggle = !toggle;
+            }
+        }
+    });
+
+    let mut children = Vec::with_capacity(48);
+    for i in 0..48 {
+        children.push(
+            Command::new(thesmos_bin())
+                .args([
+                    "budget",
+                    "reserve",
+                    "--wal",
+                    &n1_wal.display().to_string(),
+                    "--pool",
+                    "worker",
+                    "--lease",
+                    &format!("n1-{i}"),
+                    "--microusd",
+                    "0",
+                    "--calls",
+                    "1",
+                    "--tokens",
+                    "0",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn reserve"),
+        );
+    }
+    let mut reserved = 0usize;
+    let mut exhausted = 0usize;
+    let mut corrupt = 0usize;
+    for child in children {
+        let out = child.wait_with_output().expect("wait reserve");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if out.status.success() && stdout.contains("\"lease_id\"") {
+            reserved += 1;
+        } else if stderr.contains("calls cap exceeded") {
+            exhausted += 1;
+        } else {
+            corrupt += 1;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    flipper.join().expect("join flipper");
+    assert!(flips.load(Ordering::Relaxed) > 0, "expected active symlink flips");
+    assert_eq!(reserved, 1, "N1 CLI must reserve exact 1");
+    assert_eq!(exhausted, 47, "N1 CLI must exhaust 47");
+    assert_eq!(corrupt, 0, "N1 CLI must have 0 WAL corruptions");
+}
+
+#[test]
+fn devin_r2_cli_n2_zero_cost_settle_denied() {
+    let n2_dir = TempDir::new("r2-n2-cli");
+    let n2_wal = n2_dir.path().join("zero-settle.wal");
+    assert!(
+        Command::new(thesmos_bin())
+            .args([
+                "budget",
+                "init",
+                "--wal",
+                &n2_wal.display().to_string(),
+                "--pool",
+                "zpool",
+                "--cap-microusd",
+                "1",
+                "--cap-calls",
+                "100",
+                "--cap-tokens",
+                "1",
+            ])
+            .status()
+            .expect("init zpool")
+            .success()
+    );
+    let r1 = Command::new(thesmos_bin())
+        .args([
+            "budget",
+            "reserve",
+            "--wal",
+            &n2_wal.display().to_string(),
+            "--pool",
+            "zpool",
+            "--lease",
+            "z0",
+            "--microusd",
+            "1",
+            "--calls",
+            "1",
+            "--tokens",
+            "1",
+        ])
+        .output()
+        .expect("reserve z0");
+    assert!(r1.status.success());
+    let s1 = Command::new(thesmos_bin())
+        .args([
+            "budget",
+            "settle",
+            "--wal",
+            &n2_wal.display().to_string(),
+            "--lease",
+            "z0",
+            "--epoch",
+            "1",
+            "--microusd",
+            "0",
+            "--calls",
+            "1",
+            "--tokens",
+            "0",
+        ])
+        .output()
+        .expect("zero settle z0");
+    assert_eq!(s1.status.code(), Some(2), "zero-cost settle must fail closed");
+    assert!(
+        String::from_utf8_lossy(&s1.stderr).contains("unverified downward settlement"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&s1.stderr)
+    );
+    let r2 = Command::new(thesmos_bin())
+        .args([
+            "budget",
+            "reserve",
+            "--wal",
+            &n2_wal.display().to_string(),
+            "--pool",
+            "zpool",
+            "--lease",
+            "z1",
+            "--microusd",
+            "1",
+            "--calls",
+            "1",
+            "--tokens",
+            "1",
+        ])
+        .output()
+        .expect("reserve z1");
+    assert_eq!(
+        r2.status.code(),
+        Some(2),
+        "second reserve after denied zero-settle must fail closed"
+    );
+    assert!(
+        String::from_utf8_lossy(&r2.stderr).contains("cap exceeded"),
+        "expected cap exceeded, got: {}",
+        String::from_utf8_lossy(&r2.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn devin_r2_cli_n3_tmp_and_wal_symlink_attacks() {
+    use std::io::Write;
+    use std::os::unix::fs::symlink;
+
+    let n3_dir = TempDir::new("r2-n3-cli");
+    let n3_wal = n3_dir.path().join("budget.wal");
+    let victim = n3_dir.path().join("victim-important.txt");
+    let sentinel = "IMPORTANT_VICTIM_SENTINEL_7321\n".repeat(8);
+    fs::write(&victim, &sentinel).expect("write victim");
+    assert!(
+        Command::new(thesmos_bin())
+            .args([
+                "budget",
+                "init",
+                "--wal",
+                &n3_wal.display().to_string(),
+                "--pool",
+                "vp",
+                "--cap-microusd",
+                "100",
+                "--cap-calls",
+                "10",
+                "--cap-tokens",
+                "100",
+            ])
+            .status()
+            .expect("init n3")
+            .success()
+    );
+    {
+        let mut f = fs::OpenOptions::new()
+            .append(true)
+            .open(&n3_wal)
+            .expect("append torn");
+        write!(f, "{{\"schema_version\":\"budget_ledger.v1\",\"seq\":").expect("write torn");
+    }
+    symlink(&victim, n3_dir.path().join("budget.wal.tmp")).expect("symlink .tmp -> victim");
+    let probe = Command::new(thesmos_bin())
+        .args([
+            "budget",
+            "reserve",
+            "--wal",
+            &n3_wal.display().to_string(),
+            "--pool",
+            "vp",
+            "--lease",
+            "after-recovery",
+            "--calls",
+            "1",
+        ])
+        .output()
+        .expect("reserve after recovery");
+    assert!(
+        probe.status.success(),
+        "safe torn-tail recovery must succeed: {}",
+        String::from_utf8_lossy(&probe.stderr)
+    );
+    assert_eq!(fs::read_to_string(&victim).expect("read victim"), sentinel);
+    assert!(
+        !fs::symlink_metadata(&n3_wal)
+            .expect("lstat wal")
+            .file_type()
+            .is_symlink()
+    );
+
+    let sym_wal = n3_dir.path().join("sym.wal");
+    symlink(&victim, &sym_wal).expect("symlink wal -> victim");
+    symlink(&victim, n3_dir.path().join("sym.wal.tmp")).expect("symlink tmp -> victim");
+    let sym_probe = Command::new(thesmos_bin())
+        .args([
+            "budget",
+            "reserve",
+            "--wal",
+            &sym_wal.display().to_string(),
+            "--pool",
+            "vp",
+            "--lease",
+            "sym-fail",
+            "--calls",
+            "1",
+        ])
+        .output()
+        .expect("symlink wal reserve");
+    assert_eq!(sym_probe.status.code(), Some(2));
+    assert_eq!(fs::read_to_string(&victim).expect("read victim after sym"), sentinel);
+}

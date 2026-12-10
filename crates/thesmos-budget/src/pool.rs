@@ -1,16 +1,19 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use thesmos_contracts::fs_guard::{
+    FileIdentity, ParentDirLock, atomic_rewrite_regular_file, ensure_parent_dir_exists,
+    inspect_regular_file_nofollow, open_regular_append_nofollow, open_regular_read_nofollow,
+};
 use thesmos_contracts::{
-    BudgetLedgerEntryV1, BudgetOpV1, BudgetPoolInitConfigV1, CapabilityGrantV1, ContractError,
-    MartingaleSnapshotV1, SCHEMA_BUDGET_LEDGER_V1, TrustTier, ZERO_HASH_HEX, hex_to_bytes,
-    to_canonical_json,
+    BudgetLedgerEntryV1, BudgetOpV1, BudgetPoolInitConfigV1, CanonicalEncoder, CapabilityGrantV1,
+    ContractError, MartingaleSnapshotV1, SCHEMA_BUDGET_LEDGER_V1, TrustTier, ZERO_HASH_HEX,
+    hex_to_bytes, to_canonical_json,
 };
 
 use crate::error::BudgetError;
@@ -52,6 +55,41 @@ pub struct ActiveLease {
     pub est_tokens: u64,
 }
 
+/// Cryptographically authenticated metering proof issued by an independent mediator cost meter,
+/// permitting downward settlement (`actual < reserved`) only when signed by a trusted meter key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeteredSettlementProof {
+    pub lease_id: String,
+    pub lease_epoch: u64,
+    pub actual_microusd: u64,
+    pub actual_calls: u64,
+    pub actual_tokens: u64,
+    pub signature_hex: String,
+}
+
+impl MeteredSettlementProof {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        let mut enc = CanonicalEncoder::new(b"thesmos.metered_settlement.v1");
+        enc.write_str(&self.lease_id);
+        enc.write_u64(self.lease_epoch);
+        enc.write_u64(self.actual_microusd);
+        enc.write_u64(self.actual_calls);
+        enc.write_u64(self.actual_tokens);
+        enc.into_bytes()
+    }
+}
+
+#[derive(Debug)]
+struct SettleParams<'a> {
+    lease_id: &'a str,
+    lease_epoch: u64,
+    actual_microusd: u64,
+    actual_calls: u64,
+    actual_tokens: u64,
+    allow_verified_downward: bool,
+    now_unix: u64,
+}
+
 #[derive(Debug)]
 struct AppendEntryParams<'a> {
     pool_id: &'a str,
@@ -81,7 +119,7 @@ pub struct BudgetPoolManager {
     last_seq: u64,
     last_hash: String,
     next_epoch: u64,
-    synced_bytes: u64,
+    synced_identity: Option<FileIdentity>,
 }
 
 impl BudgetPoolManager {
@@ -95,21 +133,17 @@ impl BudgetPoolManager {
             last_seq: 0,
             last_hash: ZERO_HASH_HEX.to_string(),
             next_epoch: 1,
-            synced_bytes: 0,
+            synced_identity: None,
         }
     }
 
     pub fn open_or_create(wal_path: impl AsRef<Path>) -> Result<Self, BudgetError> {
         let wal_path = wal_path.as_ref().to_path_buf();
-        if let Some(parent) = wal_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let _lock = acquire_exclusive_lock(&wal_path)?;
+        ensure_parent_dir_exists(&wal_path)?;
+        let lock = ParentDirLock::acquire_exclusive(&wal_path)?;
         let mut mgr = Self::empty_for_path(wal_path.clone());
-        if wal_path.exists() {
-            mgr.recover_from_wal_locked()?;
+        if inspect_regular_file_nofollow(&wal_path)?.is_some() {
+            mgr.recover_from_wal_locked(&lock)?;
         }
         Ok(mgr)
     }
@@ -119,8 +153,8 @@ impl BudgetPoolManager {
         config: PoolConfig,
         now_unix: u64,
     ) -> Result<BudgetLedgerEntryV1, BudgetError> {
-        let _lock = acquire_exclusive_lock(&self.wal_path)?;
-        self.sync_from_wal_locked()?;
+        let lock = ParentDirLock::acquire_exclusive(&self.wal_path)?;
+        self.sync_from_wal_locked(&lock)?;
         if self.pools.contains_key(&config.pool_id) {
             return Err(BudgetError::PoolAlreadyExists(config.pool_id));
         }
@@ -143,21 +177,24 @@ impl BudgetPoolManager {
             alpha: config.alpha,
             max_allowed_tier: martingale.max_allowed_tier(),
         };
-        let entry = self.append_entry_locked(AppendEntryParams {
-            pool_id: &config.pool_id,
-            parent_pool_id: config.parent_pool_id.clone(),
-            lease_id: format!("init-{}", config.pool_id),
-            lease_epoch: 0,
-            op: BudgetOpV1::InitPool,
-            amount_microusd: config.cap_microusd,
-            calls: config.cap_calls,
-            tokens: config.cap_tokens,
-            trust_tier_after: Some(tier),
-            martingale_wealth: Some(1.0),
-            init_config: Some(init_config),
-            martingale_state: Some(martingale.snapshot()),
-            timestamp_unix: now_unix,
-        })?;
+        let entry = self.append_entry_locked(
+            &lock,
+            AppendEntryParams {
+                pool_id: &config.pool_id,
+                parent_pool_id: config.parent_pool_id.clone(),
+                lease_id: format!("init-{}", config.pool_id),
+                lease_epoch: 0,
+                op: BudgetOpV1::InitPool,
+                amount_microusd: config.cap_microusd,
+                calls: config.cap_calls,
+                tokens: config.cap_tokens,
+                trust_tier_after: Some(tier),
+                martingale_wealth: Some(1.0),
+                init_config: Some(init_config),
+                martingale_state: Some(martingale.snapshot()),
+                timestamp_unix: now_unix,
+            },
+        )?;
         self.pools.insert(
             config.pool_id.clone(),
             PoolState {
@@ -184,8 +221,8 @@ impl BudgetPoolManager {
         est_tokens: u64,
         now_unix: u64,
     ) -> Result<ActiveLease, BudgetError> {
-        let _lock = acquire_exclusive_lock(&self.wal_path)?;
-        self.sync_from_wal_locked()?;
+        let lock = ParentDirLock::acquire_exclusive(&self.wal_path)?;
+        self.sync_from_wal_locked(&lock)?;
         if self.seen_leases.contains(lease_id) {
             return Err(BudgetError::DoubleSpendRejected(lease_id.to_string()));
         }
@@ -230,21 +267,24 @@ impl BudgetPoolManager {
             .get(pool_id)
             .and_then(|p| p.config.parent_pool_id.clone());
 
-        self.append_entry_locked(AppendEntryParams {
-            pool_id,
-            parent_pool_id: parent_id,
-            lease_id: lease_id.to_string(),
-            lease_epoch: epoch,
-            op: BudgetOpV1::Reserve,
-            amount_microusd: est_microusd,
-            calls: est_calls,
-            tokens: est_tokens,
-            trust_tier_after: None,
-            martingale_wealth: None,
-            init_config: None,
-            martingale_state: None,
-            timestamp_unix: now_unix,
-        })?;
+        self.append_entry_locked(
+            &lock,
+            AppendEntryParams {
+                pool_id,
+                parent_pool_id: parent_id,
+                lease_id: lease_id.to_string(),
+                lease_epoch: epoch,
+                op: BudgetOpV1::Reserve,
+                amount_microusd: est_microusd,
+                calls: est_calls,
+                tokens: est_tokens,
+                trust_tier_after: None,
+                martingale_wealth: None,
+                init_config: None,
+                martingale_state: None,
+                timestamp_unix: now_unix,
+            },
+        )?;
         self.next_epoch = epoch + 1;
 
         for anc_id in &ancestry {
@@ -286,7 +326,9 @@ impl BudgetPoolManager {
         Ok(lease)
     }
 
-    /// Phase 2: Settles an active lease with `lease_epoch` fencing, swapping reserved -> spent durably.
+    /// Phase 2 (conservative/unattested): Settles an active lease with `lease_epoch` fencing,
+    /// enforcing `actual >= reserved` across all dimensions so unattested callers cannot refund
+    /// nonzero reservations to zero or lower cost.
     pub fn settle(
         &mut self,
         lease_id: &str,
@@ -296,20 +338,95 @@ impl BudgetPoolManager {
         actual_tokens: u64,
         now_unix: u64,
     ) -> Result<BudgetLedgerEntryV1, BudgetError> {
-        let _lock = acquire_exclusive_lock(&self.wal_path)?;
-        self.sync_from_wal_locked()?;
+        self.settle_internal(SettleParams {
+            lease_id,
+            lease_epoch,
+            actual_microusd,
+            actual_calls,
+            actual_tokens,
+            allow_verified_downward: false,
+            now_unix,
+        })
+    }
+
+    /// Phase 2 (mediator-metered): Settles an active lease with a cryptographically verified
+    /// Ed25519 `MeteredSettlementProof`, permitting verified actuals below the reserved estimate
+    /// while still enforcing `lease_epoch` fencing and ancestry hard caps.
+    pub fn settle_with_meter_proof(
+        &mut self,
+        proof: &MeteredSettlementProof,
+        trusted_meter_pubkey: &[u8; 32],
+        now_unix: u64,
+    ) -> Result<BudgetLedgerEntryV1, BudgetError> {
+        let sig_bytes = hex_to_bytes(&proof.signature_hex)?;
+        let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+            BudgetError::InvalidMeterProof("meter signature must be 64 bytes".to_string())
+        })?;
+        let verifying = VerifyingKey::from_bytes(trusted_meter_pubkey).map_err(|_| {
+            BudgetError::InvalidMeterProof("invalid trusted meter Ed25519 public key".to_string())
+        })?;
+        let sig = Signature::from_bytes(&sig_arr);
+        verifying
+            .verify(&proof.signing_bytes(), &sig)
+            .map_err(|_| {
+                BudgetError::InvalidMeterProof("invalid Ed25519 meter signature".to_string())
+            })?;
+        self.settle_internal(SettleParams {
+            lease_id: &proof.lease_id,
+            lease_epoch: proof.lease_epoch,
+            actual_microusd: proof.actual_microusd,
+            actual_calls: proof.actual_calls,
+            actual_tokens: proof.actual_tokens,
+            allow_verified_downward: true,
+            now_unix,
+        })
+    }
+
+    fn settle_internal(
+        &mut self,
+        params: SettleParams<'_>,
+    ) -> Result<BudgetLedgerEntryV1, BudgetError> {
+        let lock = ParentDirLock::acquire_exclusive(&self.wal_path)?;
+        self.sync_from_wal_locked(&lock)?;
         let lease = self
             .active_leases
-            .get(lease_id)
+            .get(params.lease_id)
             .cloned()
-            .ok_or_else(|| BudgetError::DoubleSpendRejected(lease_id.to_string()))?;
+            .ok_or_else(|| BudgetError::DoubleSpendRejected(params.lease_id.to_string()))?;
 
-        if lease.lease_epoch != lease_epoch {
+        if lease.lease_epoch != params.lease_epoch {
             return Err(BudgetError::LeaseFenced {
-                lease_id: lease_id.to_string(),
+                lease_id: params.lease_id.to_string(),
                 expected: lease.lease_epoch,
-                actual: lease_epoch,
+                actual: params.lease_epoch,
             });
+        }
+
+        if !params.allow_verified_downward {
+            if params.actual_microusd < lease.est_microusd {
+                return Err(BudgetError::UnverifiedDownwardSettlement {
+                    lease_id: params.lease_id.to_string(),
+                    dimension: "microusd",
+                    reserved: lease.est_microusd,
+                    actual: params.actual_microusd,
+                });
+            }
+            if params.actual_calls < lease.est_calls {
+                return Err(BudgetError::UnverifiedDownwardSettlement {
+                    lease_id: params.lease_id.to_string(),
+                    dimension: "calls",
+                    reserved: lease.est_calls,
+                    actual: params.actual_calls,
+                });
+            }
+            if params.actual_tokens < lease.est_tokens {
+                return Err(BudgetError::UnverifiedDownwardSettlement {
+                    lease_id: params.lease_id.to_string(),
+                    dimension: "tokens",
+                    reserved: lease.est_tokens,
+                    actual: params.actual_tokens,
+                });
+            }
         }
 
         let ancestry = self.ancestry_chain(&lease.pool_id)?;
@@ -321,7 +438,7 @@ impl BudgetPoolManager {
             if state.config.cap_microusd > 0 && !state.config.can_report_cost {
                 return Err(BudgetError::PricingUnavailable(anc_id.clone()));
             }
-            let next_spent_usd = state.spent_microusd.saturating_add(actual_microusd);
+            let next_spent_usd = state.spent_microusd.saturating_add(params.actual_microusd);
             let next_res_usd = state.reserved_microusd.saturating_sub(lease.est_microusd);
             if next_spent_usd.saturating_add(next_res_usd) > state.config.cap_microusd {
                 return Err(BudgetError::BudgetExhausted {
@@ -329,7 +446,7 @@ impl BudgetPoolManager {
                     detail: "actual microusd exceeds cap".to_string(),
                 });
             }
-            let next_spent_calls = state.spent_calls.saturating_add(actual_calls);
+            let next_spent_calls = state.spent_calls.saturating_add(params.actual_calls);
             let next_res_calls = state.reserved_calls.saturating_sub(lease.est_calls);
             if next_spent_calls.saturating_add(next_res_calls) > state.config.cap_calls {
                 return Err(BudgetError::BudgetExhausted {
@@ -337,7 +454,7 @@ impl BudgetPoolManager {
                     detail: "actual calls exceeds cap".to_string(),
                 });
             }
-            let next_spent_tokens = state.spent_tokens.saturating_add(actual_tokens);
+            let next_spent_tokens = state.spent_tokens.saturating_add(params.actual_tokens);
             let next_res_tokens = state.reserved_tokens.saturating_sub(lease.est_tokens);
             if next_spent_tokens.saturating_add(next_res_tokens) > state.config.cap_tokens {
                 return Err(BudgetError::BudgetExhausted {
@@ -352,21 +469,24 @@ impl BudgetPoolManager {
             .get(&lease.pool_id)
             .and_then(|p| p.config.parent_pool_id.clone());
 
-        let entry = self.append_entry_locked(AppendEntryParams {
-            pool_id: &lease.pool_id,
-            parent_pool_id: parent_id,
-            lease_id: lease_id.to_string(),
-            lease_epoch,
-            op: BudgetOpV1::Settle,
-            amount_microusd: actual_microusd,
-            calls: actual_calls,
-            tokens: actual_tokens,
-            trust_tier_after: None,
-            martingale_wealth: None,
-            init_config: None,
-            martingale_state: None,
-            timestamp_unix: now_unix,
-        })?;
+        let entry = self.append_entry_locked(
+            &lock,
+            AppendEntryParams {
+                pool_id: &lease.pool_id,
+                parent_pool_id: parent_id,
+                lease_id: params.lease_id.to_string(),
+                lease_epoch: params.lease_epoch,
+                op: BudgetOpV1::Settle,
+                amount_microusd: params.actual_microusd,
+                calls: params.actual_calls,
+                tokens: params.actual_tokens,
+                trust_tier_after: None,
+                martingale_wealth: None,
+                init_config: None,
+                martingale_state: None,
+                timestamp_unix: params.now_unix,
+            },
+        )?;
 
         for anc_id in &ancestry {
             if let Some(state) = self.pools.get_mut(anc_id) {
@@ -374,21 +494,21 @@ impl BudgetPoolManager {
                 state.reserved_calls = state.reserved_calls.saturating_sub(lease.est_calls);
                 state.reserved_tokens = state.reserved_tokens.saturating_sub(lease.est_tokens);
                 state.spent_microusd =
-                    state.spent_microusd.checked_add(actual_microusd).ok_or_else(|| {
+                    state.spent_microusd.checked_add(params.actual_microusd).ok_or_else(|| {
                         BudgetError::BudgetExhausted {
                             pool_id: anc_id.clone(),
                             detail: "spent_microusd overflow".to_string(),
                         }
                     })?;
                 state.spent_calls =
-                    state.spent_calls.checked_add(actual_calls).ok_or_else(|| {
+                    state.spent_calls.checked_add(params.actual_calls).ok_or_else(|| {
                         BudgetError::BudgetExhausted {
                             pool_id: anc_id.clone(),
                             detail: "spent_calls overflow".to_string(),
                         }
                     })?;
                 state.spent_tokens =
-                    state.spent_tokens.checked_add(actual_tokens).ok_or_else(|| {
+                    state.spent_tokens.checked_add(params.actual_tokens).ok_or_else(|| {
                         BudgetError::BudgetExhausted {
                             pool_id: anc_id.clone(),
                             detail: "spent_tokens overflow".to_string(),
@@ -396,7 +516,7 @@ impl BudgetPoolManager {
                     })?;
             }
         }
-        self.active_leases.remove(lease_id);
+        self.active_leases.remove(params.lease_id);
         Ok(entry)
     }
 
@@ -407,8 +527,8 @@ impl BudgetPoolManager {
         lease_epoch: u64,
         now_unix: u64,
     ) -> Result<BudgetLedgerEntryV1, BudgetError> {
-        let _lock = acquire_exclusive_lock(&self.wal_path)?;
-        self.sync_from_wal_locked()?;
+        let lock = ParentDirLock::acquire_exclusive(&self.wal_path)?;
+        self.sync_from_wal_locked(&lock)?;
         let lease = self
             .active_leases
             .get(lease_id)
@@ -429,21 +549,24 @@ impl BudgetPoolManager {
             .get(&lease.pool_id)
             .and_then(|p| p.config.parent_pool_id.clone());
 
-        let entry = self.append_entry_locked(AppendEntryParams {
-            pool_id: &lease.pool_id,
-            parent_pool_id: parent_id,
-            lease_id: lease_id.to_string(),
-            lease_epoch,
-            op: BudgetOpV1::Release,
-            amount_microusd: lease.est_microusd,
-            calls: lease.est_calls,
-            tokens: lease.est_tokens,
-            trust_tier_after: None,
-            martingale_wealth: None,
-            init_config: None,
-            martingale_state: None,
-            timestamp_unix: now_unix,
-        })?;
+        let entry = self.append_entry_locked(
+            &lock,
+            AppendEntryParams {
+                pool_id: &lease.pool_id,
+                parent_pool_id: parent_id,
+                lease_id: lease_id.to_string(),
+                lease_epoch,
+                op: BudgetOpV1::Release,
+                amount_microusd: lease.est_microusd,
+                calls: lease.est_calls,
+                tokens: lease.est_tokens,
+                trust_tier_after: None,
+                martingale_wealth: None,
+                init_config: None,
+                martingale_state: None,
+                timestamp_unix: now_unix,
+            },
+        )?;
 
         for anc_id in &ancestry {
             if let Some(state) = self.pools.get_mut(anc_id) {
@@ -463,8 +586,8 @@ impl BudgetPoolManager {
         violation: bool,
         now_unix: u64,
     ) -> Result<MartingaleStepOutcome, BudgetError> {
-        let _lock = acquire_exclusive_lock(&self.wal_path)?;
-        self.sync_from_wal_locked()?;
+        let lock = ParentDirLock::acquire_exclusive(&self.wal_path)?;
+        self.sync_from_wal_locked(&lock)?;
         let (next_martingale, outcome, parent_id, snapshot) = {
             let state = self
                 .pools
@@ -481,21 +604,24 @@ impl BudgetPoolManager {
             (BudgetOpV1::ObserveOutcome, format!("obs-{}", self.last_seq + 1))
         };
         let epoch = self.next_epoch;
-        self.append_entry_locked(AppendEntryParams {
-            pool_id,
-            parent_pool_id: parent_id,
-            lease_id,
-            lease_epoch: epoch,
-            op,
-            amount_microusd: 0,
-            calls: 0,
-            tokens: 0,
-            trust_tier_after: Some(outcome.trust_tier),
-            martingale_wealth: Some(outcome.wealth),
-            init_config: None,
-            martingale_state: Some(snapshot),
-            timestamp_unix: now_unix,
-        })?;
+        self.append_entry_locked(
+            &lock,
+            AppendEntryParams {
+                pool_id,
+                parent_pool_id: parent_id,
+                lease_id,
+                lease_epoch: epoch,
+                op,
+                amount_microusd: 0,
+                calls: 0,
+                tokens: 0,
+                trust_tier_after: Some(outcome.trust_tier),
+                martingale_wealth: Some(outcome.wealth),
+                init_config: None,
+                martingale_state: Some(snapshot),
+                timestamp_unix: now_unix,
+            },
+        )?;
         self.next_epoch = epoch + 1;
         if let Some(state) = self.pools.get_mut(pool_id) {
             state.martingale = next_martingale;
@@ -511,8 +637,8 @@ impl BudgetPoolManager {
         human_pubkey: &[u8; 32],
         now_unix: u64,
     ) -> Result<TrustTier, BudgetError> {
-        let _lock = acquire_exclusive_lock(&self.wal_path)?;
-        self.sync_from_wal_locked()?;
+        let lock = ParentDirLock::acquire_exclusive(&self.wal_path)?;
+        self.sync_from_wal_locked(&lock)?;
         grant.validate()?;
         if grant.subject != pool_id {
             return Err(BudgetError::PromotionDenied(format!(
@@ -569,27 +695,30 @@ impl BudgetPoolManager {
         };
 
         let epoch = self.next_epoch;
-        self.append_entry_locked(AppendEntryParams {
-            pool_id,
-            parent_pool_id: parent_id,
-            lease_id: grant.grant_id.clone(),
-            lease_epoch: epoch,
-            op: BudgetOpV1::HumanPromoteTrust,
-            amount_microusd: 0,
-            calls: 0,
-            tokens: 0,
-            trust_tier_after: Some(grant.max_trust_tier),
-            martingale_wealth: Some(1.0),
-            init_config: None,
-            martingale_state: Some(MartingaleSnapshotV1 {
-                step: 0,
-                base_wealth: 1.0,
-                cp_active_sum: 0.0,
-                cp_residual: 1.0,
-                demotion_count,
-            }),
-            timestamp_unix: now_unix,
-        })?;
+        self.append_entry_locked(
+            &lock,
+            AppendEntryParams {
+                pool_id,
+                parent_pool_id: parent_id,
+                lease_id: grant.grant_id.clone(),
+                lease_epoch: epoch,
+                op: BudgetOpV1::HumanPromoteTrust,
+                amount_microusd: 0,
+                calls: 0,
+                tokens: 0,
+                trust_tier_after: Some(grant.max_trust_tier),
+                martingale_wealth: Some(1.0),
+                init_config: None,
+                martingale_state: Some(MartingaleSnapshotV1 {
+                    step: 0,
+                    base_wealth: 1.0,
+                    cp_active_sum: 0.0,
+                    cp_residual: 1.0,
+                    demotion_count,
+                }),
+                timestamp_unix: now_unix,
+            },
+        )?;
         self.next_epoch = epoch + 1;
 
         let new_tier = self
@@ -658,23 +787,23 @@ impl BudgetPoolManager {
         Ok(chain)
     }
 
-    fn sync_from_wal_locked(&mut self) -> Result<(), BudgetError> {
-        if !self.wal_path.exists() {
+    fn sync_from_wal_locked(&mut self, lock: &ParentDirLock) -> Result<(), BudgetError> {
+        let Some(meta) = inspect_regular_file_nofollow(&self.wal_path)? else {
             if self.last_seq > 0 {
                 return Err(BudgetError::WalCorrupted {
                     seq: self.last_seq,
                     detail: "WAL file disappeared on disk".to_string(),
                 });
             }
-            self.synced_bytes = 0;
+            self.synced_identity = None;
             return Ok(());
-        }
-        let disk_len = fs::metadata(&self.wal_path)?.len();
-        if disk_len == self.synced_bytes && self.synced_bytes > 0 {
+        };
+        let disk_id = FileIdentity::from_metadata(&meta);
+        if self.synced_identity == Some(disk_id) && disk_id.len > 0 {
             return Ok(());
         }
         let mut fresh = Self::empty_for_path(self.wal_path.clone());
-        fresh.recover_from_wal_locked()?;
+        fresh.recover_from_wal_locked(lock)?;
         self.pools = fresh.pools;
         self.active_leases = fresh.active_leases;
         self.seen_leases = fresh.seen_leases;
@@ -682,12 +811,13 @@ impl BudgetPoolManager {
         self.last_seq = fresh.last_seq;
         self.last_hash = fresh.last_hash;
         self.next_epoch = fresh.next_epoch;
-        self.synced_bytes = fresh.synced_bytes;
+        self.synced_identity = fresh.synced_identity;
         Ok(())
     }
 
     fn append_entry_locked(
         &mut self,
+        lock: &ParentDirLock,
         params: AppendEntryParams<'_>,
     ) -> Result<BudgetLedgerEntryV1, BudgetError> {
         let seq = self.last_seq + 1;
@@ -713,21 +843,22 @@ impl BudgetPoolManager {
         entry.entry_hash_blake3 = entry.compute_hash_hex();
         let line = to_canonical_json(&entry)?;
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.wal_path)?;
+        let (mut file, created_new) = open_regular_append_nofollow(&self.wal_path)?;
         writeln!(file, "{line}")?;
         file.sync_all()?;
-        self.synced_bytes = file.metadata()?.len();
+        if created_new {
+            lock.sync_dir()?;
+        }
+        self.synced_identity = Some(FileIdentity::from_metadata(&file.metadata()?));
 
         self.last_seq = seq;
         self.last_hash = entry.entry_hash_blake3.clone();
         Ok(entry)
     }
 
-    fn recover_from_wal_locked(&mut self) -> Result<(), BudgetError> {
-        let file = File::open(&self.wal_path)?;
+    fn recover_from_wal_locked(&mut self, lock: &ParentDirLock) -> Result<(), BudgetError> {
+        let file = open_regular_read_nofollow(&self.wal_path)?;
+        let initial_id = FileIdentity::from_metadata(&file.metadata()?);
         let reader = BufReader::new(file);
         let raw_lines: Vec<String> = reader.lines().collect::<Result<Vec<_>, _>>()?;
         let last_non_empty_idx = raw_lines.iter().rposition(|l| !l.trim().is_empty());
@@ -778,19 +909,16 @@ impl BudgetPoolManager {
         }
 
         if truncated_tail {
-            // Atomic write-rename rewrite excluding torn trailing frame.
-            let tmp_path = temp_wal_path_for(&self.wal_path);
-            {
-                let mut tmp = File::create(&tmp_path)?;
-                for l in &valid_lines {
-                    writeln!(tmp, "{l}")?;
-                }
-                tmp.sync_all()?;
+            // Atomic CSPRNG-named O_EXCL + O_NOFOLLOW write-rename rewrite + parent dir fsync.
+            let mut buf = Vec::new();
+            for l in &valid_lines {
+                writeln!(buf, "{l}")?;
             }
-            fs::rename(&tmp_path, &self.wal_path)?;
+            let new_id = atomic_rewrite_regular_file(lock, &self.wal_path, &buf)?;
+            self.synced_identity = Some(new_id);
+        } else {
+            self.synced_identity = Some(initial_id);
         }
-
-        self.synced_bytes = fs::metadata(&self.wal_path)?.len();
         Ok(())
     }
 
@@ -1041,29 +1169,6 @@ impl BudgetPoolManager {
         }
         Ok(())
     }
-}
-
-fn lock_path_for(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(".lock");
-    PathBuf::from(os)
-}
-
-fn temp_wal_path_for(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(".tmp");
-    PathBuf::from(os)
-}
-
-fn acquire_exclusive_lock(path: &Path) -> Result<File, BudgetError> {
-    let lock_path = lock_path_for(path);
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)?;
-    lock_file.lock()?;
-    Ok(lock_file)
 }
 
 fn is_torn_json_tail(trimmed: &str) -> bool {

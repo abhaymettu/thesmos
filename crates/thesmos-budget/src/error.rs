@@ -41,4 +41,17 @@ pub enum BudgetError {
 
     #[error("invalid martingale parameter: {0}")]
     InvalidParameter(String),
+
+    #[error(
+        "unverified downward settlement rejected on lease '{lease_id}' ({dimension}: actual {actual} < reserved {reserved}); conservative settlement requires actual >= reserved or an authenticated meter proof"
+    )]
+    UnverifiedDownwardSettlement {
+        lease_id: String,
+        dimension: &'static str,
+        reserved: u64,
+        actual: u64,
+    },
+
+    #[error("invalid metered settlement proof: {0}")]
+    InvalidMeterProof(String),
 }

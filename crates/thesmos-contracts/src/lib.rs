@@ -2,6 +2,7 @@
 
 pub mod canonical;
 pub mod error;
+pub mod fs_guard;
 pub mod schemas;
 
 pub use canonical::{

@@ -1,12 +1,15 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
+use thesmos_contracts::fs_guard::{
+    ParentDirLock, ensure_parent_dir_exists, inspect_regular_file_nofollow,
+    open_regular_append_nofollow, open_regular_read_nofollow,
+};
 use thesmos_contracts::{
     CanonicalEncoder, CapabilityGrantV1, ZERO_HASH_HEX, hex_to_bytes, to_canonical_json,
 };
@@ -124,19 +127,19 @@ impl GrantUsageStore {
 
     pub fn open_or_create(path: impl AsRef<Path>) -> Result<Self, PolicyError> {
         let path = path.as_ref().to_path_buf();
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|e| PolicyError::Io(e.to_string()))?;
-        }
-        let _lock = acquire_exclusive_lock(&path)?;
+        ensure_parent_dir_exists(&path).map_err(|e| PolicyError::Io(e.to_string()))?;
+        let _lock = ParentDirLock::acquire_exclusive(&path)
+            .map_err(|e| PolicyError::Io(e.to_string()))?;
         let mut store = Self {
             path: Some(path.clone()),
             usage_counts: BTreeMap::new(),
             last_seq: 0,
             last_hash: ZERO_HASH_HEX.to_string(),
         };
-        if path.exists() {
+        if inspect_regular_file_nofollow(&path)
+            .map_err(|e| PolicyError::Io(e.to_string()))?
+            .is_some()
+        {
             store.replay_file(&path)?;
         }
         Ok(store)
@@ -157,15 +160,19 @@ impl GrantUsageStore {
         grant: &CapabilityGrantV1,
         now_unix: u64,
     ) -> Result<u32, PolicyError> {
-        let _lock = if let Some(ref path) = self.path {
-            let lock = acquire_exclusive_lock(path)?;
+        let lock = if let Some(ref path) = self.path {
+            let lock = ParentDirLock::acquire_exclusive(path)
+                .map_err(|e| PolicyError::Io(e.to_string()))?;
             let mut fresh = Self {
                 path: Some(path.clone()),
                 usage_counts: BTreeMap::new(),
                 last_seq: 0,
                 last_hash: ZERO_HASH_HEX.to_string(),
             };
-            if path.exists() {
+            if inspect_regular_file_nofollow(path)
+                .map_err(|e| PolicyError::Io(e.to_string()))?
+                .is_some()
+            {
                 fresh.replay_file(path)?;
             }
             self.usage_counts = fresh.usage_counts;
@@ -201,13 +208,15 @@ impl GrantUsageStore {
 
         if let Some(ref path) = self.path {
             let line = to_canonical_json(&entry)?;
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
+            let (mut file, created_new) = open_regular_append_nofollow(path)
                 .map_err(|e| PolicyError::Io(e.to_string()))?;
             writeln!(file, "{line}").map_err(|e| PolicyError::Io(e.to_string()))?;
             file.sync_all().map_err(|e| PolicyError::Io(e.to_string()))?;
+            if created_new && let Some(ref dir_lock) = lock {
+                dir_lock
+                    .sync_dir()
+                    .map_err(|e| PolicyError::Io(e.to_string()))?;
+            }
         }
 
         self.usage_counts.insert(grant.grant_id.clone(), next_used);
@@ -217,7 +226,8 @@ impl GrantUsageStore {
     }
 
     fn replay_file(&mut self, path: &Path) -> Result<(), PolicyError> {
-        let file = File::open(path).map_err(|e| PolicyError::Io(e.to_string()))?;
+        let file =
+            open_regular_read_nofollow(path).map_err(|e| PolicyError::Io(e.to_string()))?;
         let reader = BufReader::new(file);
         for line in reader.lines() {
             let line = line.map_err(|e| PolicyError::Io(e.to_string()))?;
@@ -274,24 +284,4 @@ impl GrantUsageStore {
         }
         Ok(())
     }
-}
-
-fn lock_path_for(path: &Path) -> PathBuf {
-    let mut os = path.as_os_str().to_os_string();
-    os.push(".lock");
-    PathBuf::from(os)
-}
-
-fn acquire_exclusive_lock(path: &Path) -> Result<File, PolicyError> {
-    let lock_path = lock_path_for(path);
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|e| PolicyError::Io(e.to_string()))?;
-    lock_file
-        .lock()
-        .map_err(|e| PolicyError::Io(e.to_string()))?;
-    Ok(lock_file)
 }
