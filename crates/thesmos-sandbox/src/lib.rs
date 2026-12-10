@@ -639,15 +639,37 @@ mod tests {
     fn live_clone3_userns_and_udp_port_bypass_are_blocked_under_confinement() {
         use std::process::Command;
 
-        let exe = std::env::current_exe().expect("test exe");
-        let profile_dir = exe.parent().expect("deps").parent().expect("profile");
-        let probe_bin = profile_dir.join("examples").join("thesmos_redteam_probe");
         let mut build_cmd = Command::new(env!("CARGO"));
-        build_cmd.args(["build", "-p", "thesmos-sandbox", "--example", "thesmos_redteam_probe"]);
-        if profile_dir.file_name().and_then(|s| s.to_str()) == Some("release") {
+        build_cmd.args([
+            "build",
+            "-p",
+            "thesmos-sandbox",
+            "--example",
+            "thesmos_redteam_probe",
+            "--message-format=json",
+        ]);
+        if cfg!(not(debug_assertions)) {
             build_cmd.arg("--release");
         }
-        assert!(build_cmd.status().expect("build probe").success());
+        let build_out = build_cmd.output().expect("build probe");
+        assert!(
+            build_out.status.success(),
+            "build probe failed: {}",
+            String::from_utf8_lossy(&build_out.stderr)
+        );
+        let probe_bin = String::from_utf8_lossy(&build_out.stdout)
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find_map(|msg| {
+                if msg.get("reason")?.as_str()? == "compiler-artifact"
+                    && msg.get("target")?.get("name")?.as_str()? == "thesmos_redteam_probe"
+                {
+                    msg.get("executable")?.as_str().map(PathBuf::from)
+                } else {
+                    None
+                }
+            })
+            .expect("locate thesmos_redteam_probe executable in cargo JSON output");
         let probe_canon = fs::canonicalize(&probe_bin).expect("canonical probe");
         let ws = TempDirGuard::new("clone3-udp");
 

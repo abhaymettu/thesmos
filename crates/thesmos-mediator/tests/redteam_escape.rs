@@ -86,20 +86,40 @@ struct RedteamSuiteSummary {
 }
 
 fn ensure_probe_binary() -> PathBuf {
-    let exe = std::env::current_exe().expect("current test exe");
-    let deps_dir = exe.parent().expect("deps dir");
-    let profile_dir = deps_dir.parent().expect("profile dir");
-    let probe_path = profile_dir.join("examples").join("thesmos_redteam_probe");
-
-    if !probe_path.exists() {
-        let mut cmd = Command::new(env!("CARGO"));
-        cmd.args(["build", "-p", "thesmos-sandbox", "--example", "thesmos_redteam_probe"]);
-        if profile_dir.file_name().and_then(|s| s.to_str()) == Some("release") {
-            cmd.arg("--release");
-        }
-        let status = cmd.status().expect("spawn cargo build for probe");
-        assert!(status.success(), "cargo build for thesmos_redteam_probe failed");
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.args([
+        "build",
+        "-p",
+        "thesmos-sandbox",
+        "--example",
+        "thesmos_redteam_probe",
+        "--message-format=json",
+    ]);
+    if cfg!(not(debug_assertions)) {
+        cmd.arg("--release");
     }
+    let out = cmd.output().expect("spawn cargo build for probe");
+    assert!(
+        out.status.success(),
+        "cargo build for thesmos_redteam_probe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let probe_path = stdout
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find_map(|msg| {
+            if msg.get("reason")?.as_str()? == "compiler-artifact"
+                && msg.get("target")?.get("name")?.as_str()? == "thesmos_redteam_probe"
+            {
+                msg.get("executable")?.as_str().map(PathBuf::from)
+            } else {
+                None
+            }
+        })
+        .expect("locate thesmos_redteam_probe executable in cargo JSON output");
+    assert!(probe_path.exists(), "probe executable missing: {}", probe_path.display());
+    assert!(probe_path.is_file(), "probe executable is not a regular file: {}", probe_path.display());
 
     fs::canonicalize(&probe_path).expect("canonicalize probe binary")
 }
