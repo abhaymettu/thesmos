@@ -129,6 +129,7 @@ impl GrantUsageStore {
         {
             fs::create_dir_all(parent).map_err(|e| PolicyError::Io(e.to_string()))?;
         }
+        let _lock = acquire_exclusive_lock(&path)?;
         let mut store = Self {
             path: Some(path.clone()),
             usage_counts: BTreeMap::new(),
@@ -156,6 +157,25 @@ impl GrantUsageStore {
         grant: &CapabilityGrantV1,
         now_unix: u64,
     ) -> Result<u32, PolicyError> {
+        let _lock = if let Some(ref path) = self.path {
+            let lock = acquire_exclusive_lock(path)?;
+            let mut fresh = Self {
+                path: Some(path.clone()),
+                usage_counts: BTreeMap::new(),
+                last_seq: 0,
+                last_hash: ZERO_HASH_HEX.to_string(),
+            };
+            if path.exists() {
+                fresh.replay_file(path)?;
+            }
+            self.usage_counts = fresh.usage_counts;
+            self.last_seq = fresh.last_seq;
+            self.last_hash = fresh.last_hash;
+            Some(lock)
+        } else {
+            None
+        };
+
         let used = self.used_count(&grant.grant_id);
         if grant.max_uses == 0 || used >= grant.max_uses {
             return Err(PolicyError::GrantExhausted {
@@ -254,4 +274,24 @@ impl GrantUsageStore {
         }
         Ok(())
     }
+}
+
+fn lock_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn acquire_exclusive_lock(path: &Path) -> Result<File, PolicyError> {
+    let lock_path = lock_path_for(path);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| PolicyError::Io(e.to_string()))?;
+    lock_file
+        .lock()
+        .map_err(|e| PolicyError::Io(e.to_string()))?;
+    Ok(lock_file)
 }

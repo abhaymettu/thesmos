@@ -33,6 +33,8 @@ pub struct AttestationLedger {
     path: PathBuf,
     events: Vec<AttestationEventV1>,
     leaf_hashes: Vec<[u8; 32]>,
+    trusted_witnesses: Option<BTreeSet<String>>,
+    synced_bytes: u64,
 }
 
 impl AttestationLedger {
@@ -50,10 +52,13 @@ impl AttestationLedger {
         {
             fs::create_dir_all(parent)?;
         }
+        let _lock = acquire_exclusive_lock(&path)?;
         let mut ledger = Self {
             path: path.clone(),
             events: Vec::new(),
             leaf_hashes: Vec::new(),
+            trusted_witnesses: trusted_witnesses.cloned(),
+            synced_bytes: 0,
         };
         if path.exists() {
             let loaded = read_events_from_file(&path)?;
@@ -62,6 +67,7 @@ impl AttestationLedger {
                 ledger.leaf_hashes.push(event_merkle_leaf(ev));
             }
             ledger.events = loaded;
+            ledger.synced_bytes = fs::metadata(&path)?.len();
         }
         Ok(ledger)
     }
@@ -75,6 +81,8 @@ impl AttestationLedger {
         items_checked: u64,
         timestamp_unix: u64,
     ) -> Result<AttestationEventV1, AttestError> {
+        let _lock = acquire_exclusive_lock(&self.path)?;
+        self.sync_from_disk_locked()?;
         if matches!(
             event_kind,
             AttestationKindV1::CommitBoundary | AttestationKindV1::AtifSeal
@@ -92,7 +100,7 @@ impl AttestationLedger {
             timestamp_unix,
         )?;
         event.event_hash_blake3 = event.compute_hash_hex();
-        self.persist_event(event.clone())?;
+        self.persist_event_locked(event.clone())?;
         Ok(event)
     }
 
@@ -106,6 +114,8 @@ impl AttestationLedger {
         timestamp_unix: u64,
         witnesses: (&WitnessKeypair, &WitnessKeypair),
     ) -> Result<AttestationEventV1, AttestError> {
+        let _lock = acquire_exclusive_lock(&self.path)?;
+        self.sync_from_disk_locked()?;
         let mut event = self.build_unsigned_event(
             event_kind,
             claim_id.into(),
@@ -114,12 +124,43 @@ impl AttestationLedger {
             timestamp_unix,
         )?;
         cosign_event_2of2(&mut event, witnesses.0, witnesses.1)?;
-        self.persist_event(event.clone())?;
+        self.persist_event_locked(event.clone())?;
         Ok(event)
     }
 
     pub fn events(&self) -> &[AttestationEventV1] {
         &self.events
+    }
+
+    fn sync_from_disk_locked(&mut self) -> Result<(), AttestError> {
+        if !self.path.exists() {
+            if !self.events.is_empty() {
+                return Err(AttestError::LedgerTampered {
+                    seq: self.events.len() as u64,
+                    detail: "ledger file disappeared on disk".to_string(),
+                });
+            }
+            self.synced_bytes = 0;
+            return Ok(());
+        }
+        let disk_len = fs::metadata(&self.path)?.len();
+        if disk_len == self.synced_bytes && self.synced_bytes > 0 {
+            return Ok(());
+        }
+        let loaded = read_events_from_file(&self.path)?;
+        if self.trusted_witnesses.is_some() {
+            verify_event_chain(&loaded, self.trusted_witnesses.as_ref())?;
+        } else {
+            verify_event_chain_for_writer_sync(&loaded)?;
+        }
+        let mut leaves = Vec::with_capacity(loaded.len());
+        for ev in &loaded {
+            leaves.push(event_merkle_leaf(ev));
+        }
+        self.leaf_hashes = leaves;
+        self.events = loaded;
+        self.synced_bytes = disk_len;
+        Ok(())
     }
 
     fn build_unsigned_event(
@@ -159,15 +200,7 @@ impl AttestationLedger {
         })
     }
 
-    fn persist_event(&mut self, event: AttestationEventV1) -> Result<(), AttestError> {
-        let lock_path = self.path.with_extension("lock");
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        lock_file.lock()?;
-
+    fn persist_event_locked(&mut self, event: AttestationEventV1) -> Result<(), AttestError> {
         let line = to_canonical_json(&event)?;
         let mut file = OpenOptions::new()
             .create(true)
@@ -175,8 +208,7 @@ impl AttestationLedger {
             .open(&self.path)?;
         writeln!(file, "{line}")?;
         file.sync_all()?;
-        drop(lock_file);
-
+        self.synced_bytes = file.metadata()?.len();
         self.leaf_hashes.push(event_merkle_leaf(&event));
         self.events.push(event);
         Ok(())
@@ -188,7 +220,9 @@ pub fn verify_ledger_file(
     path: impl AsRef<Path>,
     trusted_witnesses: Option<&BTreeSet<String>>,
 ) -> Result<LedgerVerificationReport, AttestError> {
-    let events = read_events_from_file(path.as_ref())?;
+    let path = path.as_ref();
+    let _shared_lock = try_acquire_shared_lock(path);
+    let events = read_events_from_file(path)?;
     verify_event_chain(&events, trusted_witnesses)
 }
 
@@ -315,4 +349,87 @@ fn merkle_leaf_hash_for_fields(
     buf.push(0xff);
     buf.extend_from_slice(payload_digest.as_bytes());
     merkle_leaf_hash(&buf)
+}
+
+fn verify_event_chain_for_writer_sync(events: &[AttestationEventV1]) -> Result<(), AttestError> {
+    let mut prev_hash = ZERO_HASH_HEX.to_string();
+    let mut leaves: Vec<[u8; 32]> = Vec::with_capacity(events.len());
+    for (idx, ev) in events.iter().enumerate() {
+        let expected_seq = (idx + 1) as u64;
+        ev.validate()?;
+        if ev.seq != expected_seq {
+            return Err(AttestError::LedgerTampered {
+                seq: ev.seq,
+                detail: format!("expected seq {expected_seq}, got {}", ev.seq),
+            });
+        }
+        if ev.prev_hash_blake3 != prev_hash {
+            return Err(AttestError::LedgerTampered {
+                seq: ev.seq,
+                detail: "prev_hash_blake3 chain discontinuity".to_string(),
+            });
+        }
+        if requires_nonzero_items(ev.event_kind) && ev.items_checked == 0 {
+            return Err(AttestError::VacuousClaim { seq: ev.seq });
+        }
+        leaves.push(event_merkle_leaf(ev));
+        let expected_root = compute_merkle_root_hex(&leaves);
+        if ev.merkle_root_blake3 != expected_root {
+            return Err(AttestError::LedgerTampered {
+                seq: ev.seq,
+                detail: format!(
+                    "merkle_root_blake3 mismatch: expected {expected_root}, got {}",
+                    ev.merkle_root_blake3
+                ),
+            });
+        }
+        let payload = ev.signing_payload();
+        let mut distinct_keys = BTreeSet::new();
+        for ws in &ev.witness_signatures {
+            let pk = decode_pubkey_bytes(&ws.pubkey_hex)?;
+            verify_single_witness_sig(&payload, ws)?;
+            distinct_keys.insert(pk);
+        }
+        if matches!(
+            ev.event_kind,
+            AttestationKindV1::CommitBoundary | AttestationKindV1::AtifSeal
+        ) && distinct_keys.len() < 2
+        {
+            return Err(AttestError::InsufficientWitnesses {
+                seq: ev.seq,
+                found: distinct_keys.len(),
+            });
+        }
+        prev_hash = ev.event_hash_blake3.clone();
+    }
+    Ok(())
+}
+
+fn lock_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn acquire_exclusive_lock(path: &Path) -> Result<File, AttestError> {
+    let lock_path = lock_path_for(path);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock_file.lock()?;
+    Ok(lock_file)
+}
+
+fn try_acquire_shared_lock(path: &Path) -> Option<File> {
+    let lock_path = lock_path_for(path);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok()?;
+    lock_file.lock_shared().ok()?;
+    Some(lock_file)
 }

@@ -224,4 +224,161 @@ mod tests {
             "symlink executable pointing to /bin/sh MUST be evaluated against canonical target and denied"
         );
     }
+
+    #[test]
+    fn devin_b3_zero_estimate_fails_closed_and_conservative_bound_settles_non_zero() {
+        use thesmos_budget::{BudgetPoolManager, PoolConfig};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("thesmos-b3-{nanos}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let wal = dir.join("budget.wal");
+
+        {
+            let mut mgr = BudgetPoolManager::open_or_create(&wal).expect("open wal");
+            mgr.create_pool(
+                PoolConfig {
+                    pool_id: "p1".to_string(),
+                    parent_pool_id: None,
+                    cap_microusd: 1,
+                    cap_calls: 10,
+                    cap_tokens: 1,
+                    can_report_cost: true,
+                    initial_trust_tier: TrustTier::L1StageGated,
+                    outward_or_money_or_zone_c: false,
+                    p0: 0.01,
+                    alpha: 0.01,
+                },
+                100,
+            )
+            .expect("create pool");
+        }
+
+        let ir = PolicyIr::compile(test_bundle()).expect("compile");
+
+        // Omitted/zero estimates against cap_microusd=1, cap_tokens=1 MUST fail closed!
+        let mut zero_spec = MediatedExecSpec::new(
+            "agent:worker",
+            vec!["/bin/echo".to_string(), "free-ride".to_string()],
+        );
+        zero_spec.budget_wal = Some(wal.clone());
+        zero_spec.budget_pool_id = Some("p1".to_string());
+        let zero_res = execute_single_shot(&ir, &zero_spec, None).expect("zero exec");
+        assert!(
+            !zero_res.allowed,
+            "zero-estimate exec MUST fail closed against nonzero cost/token cap"
+        );
+        assert!(
+            zero_res.decision_receipt.reason.contains("nonzero conservative"),
+            "unexpected reason: {}",
+            zero_res.decision_receipt.reason
+        );
+
+        // Explicit conservative bound (1, 1) runs ONCE and settles nonzero (1, 1); 2nd call exhausts cap!
+        let mut bounded_spec = zero_spec.clone();
+        bounded_spec.est_microusd = 1;
+        bounded_spec.est_tokens = 1;
+        let first = execute_single_shot(&ir, &bounded_spec, None).expect("first bounded");
+        assert!(first.allowed, "first conservative-bounded call should succeed");
+        let second = execute_single_shot(&ir, &bounded_spec, None).expect("second bounded");
+        assert!(!second.allowed, "second call must fail closed after conservative settlement");
+
+        let reopened = BudgetPoolManager::open_or_create(&wal).expect("reopen wal");
+        let pool = reopened.pool("p1").expect("p1");
+        assert_eq!(pool.spent_microusd, 1);
+        assert_eq!(pool.spent_tokens, 1);
+        assert_eq!(pool.spent_calls, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn devin_b4_and_add_d_h1_forged_expiry_denied_and_default_uid_pinning_enforced() {
+        use ed25519_dalek::{Signer, SigningKey};
+        use thesmos_contracts::{CapabilityGrantV1, SCHEMA_CAPABILITY_GRANT_V1, bytes_to_hex};
+        use thesmos_sandbox::current_effective_uid;
+
+        let key = SigningKey::from_bytes(&[91u8; 32]);
+        let pk_hex = bytes_to_hex(&key.verifying_key().to_bytes());
+        let mut bundle = test_bundle();
+        bundle.rules[0].require_grant = true;
+        bundle.trusted_grant_issuers.insert(pk_hex.clone());
+        let ir = PolicyIr::compile(bundle).expect("compile");
+
+        // Additional D: SessionMediator::new pins expected_uid to geteuid() by default.
+        let default_med = SessionMediator::new(ir.clone());
+        assert_eq!(default_med.expected_uid(), Some(current_effective_uid()));
+
+        // Blocking #4 via H1 EvaluatePolicy: forged now_unix=50 on expires_at_unix=100 MUST DENY.
+        let echo_path = canonical_echo();
+        let echo_parent = std::path::Path::new(&echo_path)
+            .parent()
+            .expect("parent")
+            .to_string_lossy()
+            .into_owned();
+        let mut expired = CapabilityGrantV1 {
+            schema_version: SCHEMA_CAPABILITY_GRANT_V1.to_string(),
+            grant_id: "h1-expired".to_string(),
+            parent_grant_id: None,
+            issuer: "human".to_string(),
+            subject: "agent:test".to_string(),
+            allowed_actions: vec!["proc.exec".to_string()],
+            allowed_path_prefixes: vec![echo_parent],
+            max_sensitivity: SensitivityZone::ZoneB,
+            max_trust_tier: TrustTier::L2FinalGate,
+            outward_allowed: false,
+            money_allowed: false,
+            max_uses: 2,
+            expires_at_unix: 100,
+            signature_hex: None,
+            issuer_pubkey_hex: Some(pk_hex),
+        };
+        let sig = key.sign(&expired.signing_bytes());
+        expired.signature_hex = Some(bytes_to_hex(&sig.to_bytes()));
+
+        let resp = default_med.handle_request(MediatorRpcRequest::EvaluatePolicy {
+            request: Box::new(ActionRequest {
+                request_id: "h1-forged".to_string(),
+                event: "PreToolUse".to_string(),
+                principal: "agent:test".to_string(),
+                action: "proc.exec".to_string(),
+                resource: echo_path,
+                trust_tier: TrustTier::L1StageGated,
+                sensitivity: SensitivityZone::ZoneA,
+                symlink_escape_marker: false,
+                grant: Some(expired),
+                now_unix: 50,
+            }),
+            stage: None,
+            hook_effects: vec![],
+        });
+        match resp {
+            MediatorRpcResponse::Decision { receipt } => {
+                assert_eq!(receipt.decision, DecisionOutcome::Deny);
+                assert!(receipt.reason.contains("expired"));
+            }
+            other => panic!("unexpected H1 response: {other:?}"),
+        }
+
+        // Additional D: mismatched expected_uid rejects peer via SO_PEERCRED.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let sock_path = std::env::temp_dir().join(format!("thesmos-uid-pin-{nanos}.sock"));
+        let listener = UnixListener::bind(&sock_path).expect("bind");
+        let wrong_uid = current_effective_uid().wrapping_add(1);
+        let pinned = SessionMediator::new(ir).with_expected_uid(wrong_uid);
+
+        let srv = thread::spawn(move || pinned.serve_one(&listener));
+        let _client_res = call_mediator(&sock_path, &MediatorRpcRequest::Ping);
+        let srv_res = srv.join().expect("join server");
+        let _ = std::fs::remove_file(&sock_path);
+        assert!(
+            matches!(srv_res, Err(MediatorError::UntrustedPeer { .. })),
+            "expected UntrustedPeer for mismatched UID, got {srv_res:?}"
+        );
+    }
 }

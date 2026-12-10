@@ -12,7 +12,9 @@ use thesmos_policy::{
     ActionRequest, AuthorityRecord, AuthorityResolution, GrantUsageStore, MediationEffect,
     MediationStage, PolicyIr, resolve_authority_update,
 };
-use thesmos_sandbox::{PeerCredentials, ProcessLifecycle, get_peer_credentials};
+use thesmos_sandbox::{
+    PeerCredentials, ProcessLifecycle, current_effective_uid, get_peer_credentials,
+};
 
 use crate::capabilities::{OsCapabilityProfile, detect_os_capabilities};
 use crate::error::MediatorError;
@@ -112,14 +114,23 @@ impl SessionMediator {
     pub fn new(policy: PolicyIr) -> Self {
         Self {
             policy,
-            expected_uid: None,
+            expected_uid: Some(current_effective_uid()),
             extra_trusted_issuers: BTreeSet::new(),
             grant_store: Mutex::new(GrantUsageStore::in_memory()),
         }
     }
 
+    pub fn expected_uid(&self) -> Option<u32> {
+        self.expected_uid
+    }
+
     pub fn with_expected_uid(mut self, uid: u32) -> Self {
         self.expected_uid = Some(uid);
+        self
+    }
+
+    pub fn allow_any_uid(mut self) -> Self {
+        self.expected_uid = None;
         self
     }
 

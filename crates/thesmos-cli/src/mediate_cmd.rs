@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use thesmos_contracts::{PolicyBundleV1, to_canonical_json};
 use thesmos_mediator::{MediatorRpcRequest, SessionMediator, call_mediator};
 use thesmos_policy::{GrantUsageStore, PolicyIr};
+use thesmos_sandbox::current_effective_uid;
 
 fn req<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<&'a str, String> {
     args.get(idx)
@@ -28,6 +29,8 @@ fn run_mediate_serve(args: &[String]) -> Result<u8, String> {
     let mut max_requests: usize = 1;
     let mut trusted_issuers: BTreeSet<String> = BTreeSet::new();
     let mut grant_store_path: Option<PathBuf> = None;
+    let mut expected_uid: Option<u32> = Some(current_effective_uid());
+    let mut allow_any_uid = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -55,6 +58,19 @@ fn run_mediate_serve(args: &[String]) -> Result<u8, String> {
                 i += 1;
                 grant_store_path = Some(PathBuf::from(req(args, i, "--grant-store")?));
             }
+            "--expected-uid" => {
+                i += 1;
+                let raw = req(args, i, "--expected-uid")?;
+                let uid = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid --expected-uid '{raw}'"))?;
+                expected_uid = Some(uid);
+                allow_any_uid = false;
+            }
+            "--allow-any-uid" => {
+                allow_any_uid = true;
+                expected_uid = None;
+            }
             other => return Err(format!("unknown flag '{other}' for mediate")),
         }
         i += 1;
@@ -69,6 +85,11 @@ fn run_mediate_serve(args: &[String]) -> Result<u8, String> {
     let ir = PolicyIr::compile(bundle).map_err(|e| e.to_string())?;
 
     let mut mediator = SessionMediator::new(ir).with_trusted_issuers(trusted_issuers);
+    if allow_any_uid {
+        mediator = mediator.allow_any_uid();
+    } else if let Some(uid) = expected_uid {
+        mediator = mediator.with_expected_uid(uid);
+    }
     if let Some(ref sp) = grant_store_path {
         let store = GrantUsageStore::open_or_create(sp).map_err(|e| e.to_string())?;
         mediator = mediator.with_grant_store(store);

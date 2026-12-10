@@ -68,6 +68,13 @@ pub struct CapabilityFdBroker {
     pub parent_grant: Option<CapabilityGrantV1>,
 }
 
+/// Returns the current process effective UID (`geteuid`).
+#[cfg(unix)]
+pub fn current_effective_uid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    unsafe { libc::geteuid() }
+}
+
 /// Queries kernel-authenticated peer credentials (`SO_PEERCRED` on Linux, `getpeereid` on macOS).
 #[cfg(unix)]
 pub fn get_peer_credentials(stream: &UnixStream) -> Result<PeerCredentials, SandboxError> {

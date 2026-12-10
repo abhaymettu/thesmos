@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use thesmos_attest::AttestationLedger;
-use thesmos_budget::BudgetPoolManager;
+use thesmos_budget::{ActiveLease, BudgetError, BudgetPoolManager};
 use thesmos_contracts::{
     AttestationEventV1, AttestationKindV1, CanonicalEncoder, CapabilityGrantV1, DecisionOutcome,
     DecisionReceiptV1, SCHEMA_DECISION_RECEIPT_V1, SensitivityZone, TrustTier, blake3_hex,
@@ -149,7 +149,7 @@ fn denied_result(
 
 struct BudgetReservation {
     manager: Option<BudgetPoolManager>,
-    lease: Option<(String, u64)>,
+    lease: Option<ActiveLease>,
     effective_tier: TrustTier,
 }
 
@@ -158,25 +158,37 @@ fn open_budget_reservation(
     request_id: &str,
     now_unix: u64,
 ) -> Result<BudgetReservation, MediatorError> {
-    let Some(ref wal_path) = spec.budget_wal else {
-        return Ok(BudgetReservation {
-            manager: None,
-            lease: None,
-            effective_tier: spec.trust_tier,
-        });
-    };
-    let Some(ref pool_id) = spec.budget_pool_id else {
-        return Ok(BudgetReservation {
-            manager: None,
-            lease: None,
-            effective_tier: spec.trust_tier,
-        });
+    let (wal_path, pool_id) = match (&spec.budget_wal, &spec.budget_pool_id) {
+        (None, None) => {
+            return Ok(BudgetReservation {
+                manager: None,
+                lease: None,
+                effective_tier: spec.trust_tier,
+            });
+        }
+        (Some(w), Some(p)) => (w, p),
+        _ => {
+            return Err(MediatorError::Budget(BudgetError::InvalidParameter(
+                "both budget_wal and budget_pool_id must be configured together".to_string(),
+            )));
+        }
     };
     let mut mgr = BudgetPoolManager::open_or_create(wal_path)?;
     let effective_tier = mgr
         .pool(pool_id)
         .map(|p| p.martingale.trust_tier().min(spec.trust_tier))
-        .ok_or_else(|| thesmos_budget::BudgetError::PoolNotFound(pool_id.clone()))?;
+        .ok_or_else(|| BudgetError::PoolNotFound(pool_id.clone()))?;
+    let (enforces_microusd, enforces_tokens) = mgr.ancestry_enforces_cost_or_token_caps(pool_id)?;
+    if enforces_microusd && spec.est_microusd == 0 {
+        return Err(MediatorError::Budget(BudgetError::InvalidParameter(format!(
+            "pool '{pool_id}' enforces cap_microusd > 0 without an independent mediator cost meter; nonzero conservative --est-microusd upper bound required"
+        ))));
+    }
+    if enforces_tokens && spec.est_tokens == 0 {
+        return Err(MediatorError::Budget(BudgetError::InvalidParameter(format!(
+            "pool '{pool_id}' enforces cap_tokens > 0 without an independent mediator token meter; nonzero conservative --est-tokens upper bound required"
+        ))));
+    }
     let lease = mgr.reserve(
         pool_id,
         request_id,
@@ -187,33 +199,34 @@ fn open_budget_reservation(
     )?;
     Ok(BudgetReservation {
         manager: Some(mgr),
-        lease: Some((lease.lease_id, lease.lease_epoch)),
+        lease: Some(lease),
         effective_tier,
     })
 }
 
 fn settle_budget_outcome(
     mgr_opt: &mut Option<BudgetPoolManager>,
-    lease_opt: Option<(String, u64)>,
+    lease_opt: Option<ActiveLease>,
     spec: &MediatedExecSpec,
     violation: bool,
     now_unix: u64,
 ) -> Result<(Option<u64>, Option<TrustTier>), MediatorError> {
-    let (Some(mgr), Some((lease_id, lease_epoch)), Some(pool_id)) =
+    let (Some(mgr), Some(lease), Some(pool_id)) =
         (mgr_opt.as_mut(), lease_opt, spec.budget_pool_id.as_deref())
     else {
         return Ok((None, None));
     };
+    // Without an independent mediator meter, settle against the reserved conservative upper bound.
     mgr.settle(
-        &lease_id,
-        lease_epoch,
-        spec.est_microusd,
-        1,
-        spec.est_tokens,
+        &lease.lease_id,
+        lease.lease_epoch,
+        lease.est_microusd,
+        lease.est_calls,
+        lease.est_tokens,
         now_unix,
     )?;
     let outcome = mgr.observe_trust_outcome(pool_id, violation, now_unix)?;
-    Ok((Some(lease_epoch), Some(outcome.trust_tier)))
+    Ok((Some(lease.lease_epoch), Some(outcome.trust_tier)))
 }
 
 fn execute_mediated_internal(
@@ -300,8 +313,8 @@ fn execute_mediated_internal(
     );
 
     if receipt.decision != DecisionOutcome::Allow {
-        if let (Some(mgr), Some((lease_id, epoch))) = (budget_mgr.as_mut(), budget_lease) {
-            let _ = mgr.release(&lease_id, epoch, now_unix);
+        if let (Some(mgr), Some(lease)) = (budget_mgr.as_mut(), budget_lease) {
+            let _ = mgr.release(&lease.lease_id, lease.lease_epoch, now_unix);
         }
         let attest_ev = append_ledger_decision(ledger_path, &receipt, now_unix)?;
         return Ok((
@@ -317,8 +330,8 @@ fn execute_mediated_internal(
 
     if let ProcessLifecycle::PersistentDaemon { ready_timeout_ms } = spec.lifecycle {
         if !allow_daemon_handle {
-            if let (Some(mgr), Some((lease_id, epoch))) = (budget_mgr.as_mut(), budget_lease) {
-                let _ = mgr.release(&lease_id, epoch, now_unix);
+            if let (Some(mgr), Some(lease)) = (budget_mgr.as_mut(), budget_lease) {
+                let _ = mgr.release(&lease.lease_id, lease.lease_epoch, now_unix);
             }
             return Err(MediatorError::Sandbox(
                 thesmos_sandbox::SandboxError::UnsupportedPlatform(

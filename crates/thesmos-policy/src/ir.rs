@@ -172,10 +172,11 @@ impl PolicyIr {
         grant_store: Option<&mut GrantUsageStore>,
     ) -> DecisionReceiptV1 {
         let t0 = Instant::now();
+        let evaluated_at_unix = mediator_now_unix();
         let action_digest = req.digest_hex();
 
         let (base_decision, matched_ids, reason, items_checked) =
-            self.eval_core(req, extra_trusted_issuers, grant_store);
+            self.eval_core(req, evaluated_at_unix, extra_trusted_issuers, grant_store);
 
         let (final_decision, final_reason) = if hook_effects.is_empty() {
             (base_decision, reason)
@@ -214,7 +215,7 @@ impl PolicyIr {
             sensitivity: req.sensitivity,
             eval_duration_us: elapsed_us,
             items_checked,
-            timestamp_unix: req.now_unix,
+            timestamp_unix: evaluated_at_unix,
             receipt_digest_blake3: String::new(),
         };
         receipt.receipt_digest_blake3 = receipt.compute_digest_hex();
@@ -224,6 +225,7 @@ impl PolicyIr {
     fn eval_core(
         &self,
         req: &ActionRequest,
+        evaluated_at_unix: u64,
         extra_trusted_issuers: Option<&BTreeSet<String>>,
         grant_store: Option<&mut GrantUsageStore>,
     ) -> (DecisionOutcome, Vec<String>, String, u64) {
@@ -320,6 +322,7 @@ impl PolicyIr {
 
             match verify_grant_for_request(
                 req,
+                evaluated_at_unix,
                 &canonical_path,
                 effective_trusted.as_ref(),
                 grant_store,
@@ -425,8 +428,15 @@ fn rule_matches_target(rule: &CompiledRule, req: &ActionRequest, canonical_path:
         && glob_match_bytes(&rule.resource_pattern, canonical_path)
 }
 
+fn mediator_now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 fn verify_grant_for_request(
     req: &ActionRequest,
+    effective_now_unix: u64,
     canonical_path: &CanonicalPosixPath,
     trusted_issuers: &BTreeSet<String>,
     grant_store: Option<&mut GrantUsageStore>,
@@ -448,13 +458,6 @@ fn verify_grant_for_request(
     if grant.max_uses == 0 {
         return Err("capability grant exhausted (max_uses == 0)".to_string());
     }
-    let effective_now_unix = if req.now_unix > 0 {
-        req.now_unix
-    } else {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
-    };
     if effective_now_unix == 0 || effective_now_unix > grant.expires_at_unix {
         return Err("capability grant expired".to_string());
     }

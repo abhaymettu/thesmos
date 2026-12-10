@@ -413,4 +413,62 @@ mod tests {
             "verify_atif_replay MUST reject outcome_grounded_durable=false"
         );
     }
+
+    #[test]
+    fn devin_b2_concurrent_attestation_ledger_writers_stay_hash_and_merkle_valid() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let path = temp_ledger_path("concurrent-storm");
+        let w1 = Arc::new(WitnessKeypair::from_seed("w1", [61u8; 32]));
+        let w2 = Arc::new(WitnessKeypair::from_seed("w2", [62u8; 32]));
+        let trusted: BTreeSet<String> = [w1.pubkey_hex(), w2.pubkey_hex()].into_iter().collect();
+
+        let workers = 24usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+        for idx in 0..workers {
+            let p = path.clone();
+            let bar = Arc::clone(&barrier);
+            let k1 = Arc::clone(&w1);
+            let k2 = Arc::clone(&w2);
+            handles.push(thread::spawn(move || {
+                let mut ledger = AttestationLedger::open_or_create(&p).expect("open");
+                bar.wait();
+                if idx % 4 == 0 {
+                    ledger
+                        .append_cosigned_commit(
+                            AttestationKindV1::CommitBoundary,
+                            format!("commit-{idx}"),
+                            blake3_hex(format!("p-{idx}").as_bytes()),
+                            1,
+                            100 + idx as u64,
+                            (&k1, &k2),
+                        )
+                        .expect("append cosigned commit");
+                } else {
+                    ledger
+                        .append_event(
+                            AttestationKindV1::PolicyDecision,
+                            format!("claim-{idx}"),
+                            blake3_hex(format!("p-{idx}").as_bytes()),
+                            1,
+                            100 + idx as u64,
+                        )
+                        .expect("append event");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("join writer");
+        }
+
+        let report = verify_ledger_file(&path, Some(&trusted)).expect("ledger intact");
+        assert!(report.valid);
+        assert_eq!(report.event_count, workers);
+        assert_eq!(report.commit_boundaries_verified, workers / 4);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+    }
 }

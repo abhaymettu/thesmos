@@ -120,7 +120,7 @@ pub fn detect_os_capabilities() -> OsCapabilityProfile {
             full_parity,
             reduced_parity: reduced,
             kernel_fs_confinement: landlock,
-            kernel_net_isolation: seccomp && landlock,
+            kernel_net_isolation: seccomp && probe.landlock_abi.is_some_and(|abi| abi >= 4),
             dynamic_syscall_mediation: ebpf_lsm,
             seat_belt_binary_present: false,
             landlock_lsm_active: landlock,

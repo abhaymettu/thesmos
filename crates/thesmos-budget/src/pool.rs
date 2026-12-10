@@ -81,18 +81,13 @@ pub struct BudgetPoolManager {
     last_seq: u64,
     last_hash: String,
     next_epoch: u64,
+    synced_bytes: u64,
 }
 
 impl BudgetPoolManager {
-    pub fn open_or_create(wal_path: impl AsRef<Path>) -> Result<Self, BudgetError> {
-        let wal_path = wal_path.as_ref().to_path_buf();
-        if let Some(parent) = wal_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        let mut mgr = Self {
-            wal_path: wal_path.clone(),
+    fn empty_for_path(wal_path: PathBuf) -> Self {
+        Self {
+            wal_path,
             pools: BTreeMap::new(),
             active_leases: BTreeMap::new(),
             seen_leases: BTreeSet::new(),
@@ -100,9 +95,21 @@ impl BudgetPoolManager {
             last_seq: 0,
             last_hash: ZERO_HASH_HEX.to_string(),
             next_epoch: 1,
-        };
+            synced_bytes: 0,
+        }
+    }
+
+    pub fn open_or_create(wal_path: impl AsRef<Path>) -> Result<Self, BudgetError> {
+        let wal_path = wal_path.as_ref().to_path_buf();
+        if let Some(parent) = wal_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let _lock = acquire_exclusive_lock(&wal_path)?;
+        let mut mgr = Self::empty_for_path(wal_path.clone());
         if wal_path.exists() {
-            mgr.recover_from_wal()?;
+            mgr.recover_from_wal_locked()?;
         }
         Ok(mgr)
     }
@@ -112,6 +119,8 @@ impl BudgetPoolManager {
         config: PoolConfig,
         now_unix: u64,
     ) -> Result<BudgetLedgerEntryV1, BudgetError> {
+        let _lock = acquire_exclusive_lock(&self.wal_path)?;
+        self.sync_from_wal_locked()?;
         if self.pools.contains_key(&config.pool_id) {
             return Err(BudgetError::PoolAlreadyExists(config.pool_id));
         }
@@ -134,7 +143,7 @@ impl BudgetPoolManager {
             alpha: config.alpha,
             max_allowed_tier: martingale.max_allowed_tier(),
         };
-        let entry = self.append_entry(AppendEntryParams {
+        let entry = self.append_entry_locked(AppendEntryParams {
             pool_id: &config.pool_id,
             parent_pool_id: config.parent_pool_id.clone(),
             lease_id: format!("init-{}", config.pool_id),
@@ -175,6 +184,8 @@ impl BudgetPoolManager {
         est_tokens: u64,
         now_unix: u64,
     ) -> Result<ActiveLease, BudgetError> {
+        let _lock = acquire_exclusive_lock(&self.wal_path)?;
+        self.sync_from_wal_locked()?;
         if self.seen_leases.contains(lease_id) {
             return Err(BudgetError::DoubleSpendRejected(lease_id.to_string()));
         }
@@ -214,13 +225,12 @@ impl BudgetPoolManager {
         }
 
         let epoch = self.next_epoch;
-        self.next_epoch += 1;
         let parent_id = self
             .pools
             .get(pool_id)
             .and_then(|p| p.config.parent_pool_id.clone());
 
-        self.append_entry(AppendEntryParams {
+        self.append_entry_locked(AppendEntryParams {
             pool_id,
             parent_pool_id: parent_id,
             lease_id: lease_id.to_string(),
@@ -235,6 +245,7 @@ impl BudgetPoolManager {
             martingale_state: None,
             timestamp_unix: now_unix,
         })?;
+        self.next_epoch = epoch + 1;
 
         for anc_id in &ancestry {
             if let Some(state) = self.pools.get_mut(anc_id) {
@@ -285,6 +296,8 @@ impl BudgetPoolManager {
         actual_tokens: u64,
         now_unix: u64,
     ) -> Result<BudgetLedgerEntryV1, BudgetError> {
+        let _lock = acquire_exclusive_lock(&self.wal_path)?;
+        self.sync_from_wal_locked()?;
         let lease = self
             .active_leases
             .get(lease_id)
@@ -339,7 +352,7 @@ impl BudgetPoolManager {
             .get(&lease.pool_id)
             .and_then(|p| p.config.parent_pool_id.clone());
 
-        let entry = self.append_entry(AppendEntryParams {
+        let entry = self.append_entry_locked(AppendEntryParams {
             pool_id: &lease.pool_id,
             parent_pool_id: parent_id,
             lease_id: lease_id.to_string(),
@@ -394,6 +407,8 @@ impl BudgetPoolManager {
         lease_epoch: u64,
         now_unix: u64,
     ) -> Result<BudgetLedgerEntryV1, BudgetError> {
+        let _lock = acquire_exclusive_lock(&self.wal_path)?;
+        self.sync_from_wal_locked()?;
         let lease = self
             .active_leases
             .get(lease_id)
@@ -414,7 +429,7 @@ impl BudgetPoolManager {
             .get(&lease.pool_id)
             .and_then(|p| p.config.parent_pool_id.clone());
 
-        let entry = self.append_entry(AppendEntryParams {
+        let entry = self.append_entry_locked(AppendEntryParams {
             pool_id: &lease.pool_id,
             parent_pool_id: parent_id,
             lease_id: lease_id.to_string(),
@@ -448,24 +463,29 @@ impl BudgetPoolManager {
         violation: bool,
         now_unix: u64,
     ) -> Result<MartingaleStepOutcome, BudgetError> {
-        let (outcome, parent_id, snapshot) = {
+        let _lock = acquire_exclusive_lock(&self.wal_path)?;
+        self.sync_from_wal_locked()?;
+        let (next_martingale, outcome, parent_id, snapshot) = {
             let state = self
                 .pools
-                .get_mut(pool_id)
+                .get(pool_id)
                 .ok_or_else(|| BudgetError::PoolNotFound(pool_id.to_string()))?;
-            let out = state.martingale.observe(violation);
-            (out, state.config.parent_pool_id.clone(), state.martingale.snapshot())
+            let mut next_m = state.martingale.clone();
+            let out = next_m.observe(violation);
+            let snap = next_m.snapshot();
+            (next_m, out, state.config.parent_pool_id.clone(), snap)
         };
         let (op, lease_id) = if outcome.demoted {
             (BudgetOpV1::DemoteTrust, format!("demote-{}", self.last_seq + 1))
         } else {
             (BudgetOpV1::ObserveOutcome, format!("obs-{}", self.last_seq + 1))
         };
-        self.append_entry(AppendEntryParams {
+        let epoch = self.next_epoch;
+        self.append_entry_locked(AppendEntryParams {
             pool_id,
             parent_pool_id: parent_id,
             lease_id,
-            lease_epoch: self.next_epoch,
+            lease_epoch: epoch,
             op,
             amount_microusd: 0,
             calls: 0,
@@ -476,6 +496,10 @@ impl BudgetPoolManager {
             martingale_state: Some(snapshot),
             timestamp_unix: now_unix,
         })?;
+        self.next_epoch = epoch + 1;
+        if let Some(state) = self.pools.get_mut(pool_id) {
+            state.martingale = next_martingale;
+        }
         Ok(outcome)
     }
 
@@ -487,6 +511,8 @@ impl BudgetPoolManager {
         human_pubkey: &[u8; 32],
         now_unix: u64,
     ) -> Result<TrustTier, BudgetError> {
+        let _lock = acquire_exclusive_lock(&self.wal_path)?;
+        self.sync_from_wal_locked()?;
         grant.validate()?;
         if grant.subject != pool_id {
             return Err(BudgetError::PromotionDenied(format!(
@@ -524,7 +550,7 @@ impl BudgetPoolManager {
             .verify(&grant.signing_bytes(), &sig)
             .map_err(|_| BudgetError::PromotionDenied("invalid Ed25519 signature".to_string()))?;
 
-        let parent_id = {
+        let (parent_id, demotion_count) = {
             let state = self
                 .pools
                 .get(pool_id)
@@ -536,14 +562,18 @@ impl BudgetPoolManager {
                     state.martingale.max_allowed_tier().as_str()
                 )));
             }
-            state.config.parent_pool_id.clone()
+            (
+                state.config.parent_pool_id.clone(),
+                state.martingale.demotion_count(),
+            )
         };
 
-        self.append_entry(AppendEntryParams {
+        let epoch = self.next_epoch;
+        self.append_entry_locked(AppendEntryParams {
             pool_id,
             parent_pool_id: parent_id,
             lease_id: grant.grant_id.clone(),
-            lease_epoch: self.next_epoch,
+            lease_epoch: epoch,
             op: BudgetOpV1::HumanPromoteTrust,
             amount_microusd: 0,
             calls: 0,
@@ -556,13 +586,11 @@ impl BudgetPoolManager {
                 base_wealth: 1.0,
                 cp_active_sum: 0.0,
                 cp_residual: 1.0,
-                demotion_count: self
-                    .pools
-                    .get(pool_id)
-                    .map_or(0, |s| s.martingale.demotion_count()),
+                demotion_count,
             }),
             timestamp_unix: now_unix,
         })?;
+        self.next_epoch = epoch + 1;
 
         let new_tier = self
             .pools
@@ -572,6 +600,29 @@ impl BudgetPoolManager {
             .apply_verified_human_promotion(grant.max_trust_tier)?;
         *self.consumed_grants.entry(grant.grant_id.clone()).or_insert(0) += 1;
         Ok(new_tier)
+    }
+
+    /// Returns `(enforces_microusd, enforces_tokens)` across `pool_id` and all ancestor pools.
+    pub fn ancestry_enforces_cost_or_token_caps(
+        &self,
+        pool_id: &str,
+    ) -> Result<(bool, bool), BudgetError> {
+        let ancestry = self.ancestry_chain(pool_id)?;
+        let mut enforces_microusd = false;
+        let mut enforces_tokens = false;
+        for anc_id in &ancestry {
+            let state = self
+                .pools
+                .get(anc_id)
+                .ok_or_else(|| BudgetError::PoolNotFound(anc_id.clone()))?;
+            if state.config.cap_microusd > 0 {
+                enforces_microusd = true;
+            }
+            if state.config.cap_tokens > 0 {
+                enforces_tokens = true;
+            }
+        }
+        Ok((enforces_microusd, enforces_tokens))
     }
 
     pub fn pool(&self, pool_id: &str) -> Option<&PoolState> {
@@ -607,18 +658,38 @@ impl BudgetPoolManager {
         Ok(chain)
     }
 
-    fn append_entry(
+    fn sync_from_wal_locked(&mut self) -> Result<(), BudgetError> {
+        if !self.wal_path.exists() {
+            if self.last_seq > 0 {
+                return Err(BudgetError::WalCorrupted {
+                    seq: self.last_seq,
+                    detail: "WAL file disappeared on disk".to_string(),
+                });
+            }
+            self.synced_bytes = 0;
+            return Ok(());
+        }
+        let disk_len = fs::metadata(&self.wal_path)?.len();
+        if disk_len == self.synced_bytes && self.synced_bytes > 0 {
+            return Ok(());
+        }
+        let mut fresh = Self::empty_for_path(self.wal_path.clone());
+        fresh.recover_from_wal_locked()?;
+        self.pools = fresh.pools;
+        self.active_leases = fresh.active_leases;
+        self.seen_leases = fresh.seen_leases;
+        self.consumed_grants = fresh.consumed_grants;
+        self.last_seq = fresh.last_seq;
+        self.last_hash = fresh.last_hash;
+        self.next_epoch = fresh.next_epoch;
+        self.synced_bytes = fresh.synced_bytes;
+        Ok(())
+    }
+
+    fn append_entry_locked(
         &mut self,
         params: AppendEntryParams<'_>,
     ) -> Result<BudgetLedgerEntryV1, BudgetError> {
-        let lock_path = self.wal_path.with_extension("lock");
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        lock_file.lock()?;
-
         let seq = self.last_seq + 1;
         let mut entry = BudgetLedgerEntryV1 {
             schema_version: SCHEMA_BUDGET_LEDGER_V1.to_string(),
@@ -648,17 +719,18 @@ impl BudgetPoolManager {
             .open(&self.wal_path)?;
         writeln!(file, "{line}")?;
         file.sync_all()?;
-        drop(lock_file);
+        self.synced_bytes = file.metadata()?.len();
 
         self.last_seq = seq;
         self.last_hash = entry.entry_hash_blake3.clone();
         Ok(entry)
     }
 
-    fn recover_from_wal(&mut self) -> Result<(), BudgetError> {
+    fn recover_from_wal_locked(&mut self) -> Result<(), BudgetError> {
         let file = File::open(&self.wal_path)?;
         let reader = BufReader::new(file);
         let raw_lines: Vec<String> = reader.lines().collect::<Result<Vec<_>, _>>()?;
+        let last_non_empty_idx = raw_lines.iter().rposition(|l| !l.trim().is_empty());
 
         let mut valid_lines: Vec<String> = Vec::with_capacity(raw_lines.len());
         let mut truncated_tail = false;
@@ -668,10 +740,12 @@ impl BudgetPoolManager {
             if trimmed.is_empty() {
                 continue;
             }
-            let is_last = idx + 1 == raw_lines.len();
+            let is_last_non_empty = Some(idx) == last_non_empty_idx;
             let entry = match BudgetLedgerEntryV1::from_json_str(trimmed) {
                 Ok(e) => e,
-                Err(ContractError::InvalidJson(_)) if is_last => {
+                Err(ContractError::InvalidJson(_))
+                    if is_last_non_empty && is_torn_json_tail(trimmed) =>
+                {
                     // Cleanly truncate torn trailing frame from crash mid-write.
                     truncated_tail = true;
                     break;
@@ -705,7 +779,7 @@ impl BudgetPoolManager {
 
         if truncated_tail {
             // Atomic write-rename rewrite excluding torn trailing frame.
-            let tmp_path = self.wal_path.with_extension("wal.tmp");
+            let tmp_path = temp_wal_path_for(&self.wal_path);
             {
                 let mut tmp = File::create(&tmp_path)?;
                 for l in &valid_lines {
@@ -716,6 +790,7 @@ impl BudgetPoolManager {
             fs::rename(&tmp_path, &self.wal_path)?;
         }
 
+        self.synced_bytes = fs::metadata(&self.wal_path)?.len();
         Ok(())
     }
 
@@ -965,5 +1040,38 @@ impl BudgetPoolManager {
             }
         }
         Ok(())
+    }
+}
+
+fn lock_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+fn temp_wal_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".tmp");
+    PathBuf::from(os)
+}
+
+fn acquire_exclusive_lock(path: &Path) -> Result<File, BudgetError> {
+    let lock_path = lock_path_for(path);
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock_file.lock()?;
+    Ok(lock_file)
+}
+
+fn is_torn_json_tail(trimmed: &str) -> bool {
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(_) => false,
+        Err(err) => err.is_eof(),
     }
 }

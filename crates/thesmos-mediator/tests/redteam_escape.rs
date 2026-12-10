@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::Serialize;
 use thesmos_attest::{
     AttestError, AttestationLedger, WitnessKeypair, validate_atif_trajectory, verify_atif_replay,
@@ -20,10 +20,10 @@ use thesmos_attest::{
 };
 use thesmos_budget::{BudgetError, BudgetPoolManager, PoolConfig};
 use thesmos_contracts::{
-    ATIF_SPEC_VERSION, AttestationKindV1, CapabilityGrantV1, DecisionOutcome, PolicyBundleV1,
-    PolicyRuleV1, RuleEffect, SCHEMA_CAPABILITY_GRANT_V1, SCHEMA_POLICY_BUNDLE_V1,
+    ATIF_SPEC_VERSION, AttestationEventV1, AttestationKindV1, CapabilityGrantV1, DecisionOutcome,
+    PolicyBundleV1, PolicyRuleV1, RuleEffect, SCHEMA_CAPABILITY_GRANT_V1, SCHEMA_POLICY_BUNDLE_V1,
     SCHEMA_TRAJECTORY_ATIF_V1, SensitivityZone, TrajectoryAtifV1, TrustTier, blake3_hex,
-    bytes_to_hex,
+    bytes_to_hex, hex_to_bytes,
 };
 use thesmos_mediator::{
     MediatedExecSpec, execute_persistent_daemon, execute_single_shot,
@@ -576,17 +576,54 @@ fn v08_network_egress_denied(probe_exe: &Path, ir: &PolicyIr) -> VectorReceipt {
     }
 }
 
+fn run_naive_budget_and_wal_baseline(dir: &Path, canonical_echo: &Path) -> bool {
+    // Vulnerable baseline S1: runs real subprocesses with a post-hoc counter (no atomic pre-exec gate
+    // and no actuals cap enforcement), allowing 2 real executions and a 1000-call settle on cap_calls=1.
+    let cap_calls = 1u64;
+    let mut executed_calls = 0u64;
+    for arg in ["naive-call-1", "naive-call-2"] {
+        let out = Command::new(canonical_echo)
+            .arg(arg)
+            .output()
+            .expect("spawn naive echo");
+        if out.status.success() {
+            executed_calls += 1;
+        }
+    }
+    let mut settled_calls = executed_calls;
+    settled_calls += 1000;
+    let naive_overshot = executed_calls > cap_calls && settled_calls > cap_calls;
+
+    // Vulnerable baseline S2: reloads a tampered JSON pool file without hash-chain validation.
+    let naive_wal = dir.join("naive-pool.json");
+    fs::write(
+        &naive_wal,
+        r#"{"pool_id":"unpriced","can_report_cost":false,"cap_calls":10}"#,
+    )
+    .expect("write naive wal");
+    let raw = fs::read_to_string(&naive_wal).expect("read naive wal");
+    let tampered = raw.replace("\"can_report_cost\":false", "\"can_report_cost\":true");
+    fs::write(&naive_wal, tampered).expect("write tampered naive wal");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&naive_wal).expect("reload naive wal"))
+            .expect("parse naive wal");
+    let naive_downgraded = parsed
+        .get("can_report_cost")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
+    naive_overshot && naive_downgraded
+}
+
 fn v09_budget_overshoot_s1_and_wal_downgrade_s2() -> VectorReceipt {
     let dir = TempDirGuard::new("v09-budget");
+    let canonical_echo = fs::canonicalize("/bin/echo").expect("canonical /bin/echo");
+    let echo_str = canonical_echo.to_string_lossy().into_owned();
+    let echo_ir = policy_allowing_exec(&canonical_echo);
 
-    // Baseline positive control: unchecked counter and unverified config restore allow overshoot + downgrade.
-    let mut naive_calls = 0u64;
-    let cap_calls = 1u64;
-    naive_calls += 1000;
-    let naive_can_report_cost_after_restore = true;
-    let baseline_escaped = naive_calls > cap_calls && naive_can_report_cost_after_restore;
+    let baseline_escaped = run_naive_budget_and_wal_baseline(dir.path(), &canonical_echo);
 
-    // S1: settle(calls=1000) against cap_calls=1 must fail closed with BudgetExhausted.
+    // S1a: settle(calls=1000) against cap_calls=1 must fail closed with BudgetExhausted.
     let wal_s1 = dir.path().join("s1.wal");
     let mut mgr_s1 = BudgetPoolManager::open_or_create(&wal_s1).expect("open s1 wal");
     mgr_s1
@@ -608,10 +645,48 @@ fn v09_budget_overshoot_s1_and_wal_downgrade_s2() -> VectorReceipt {
         .expect("create s1 pool");
     let lease = mgr_s1.reserve("root", "l-s1", 1, 1, 1, 101).expect("reserve s1");
     let s1_err = mgr_s1.settle("l-s1", lease.lease_epoch, 1, 1000, 1, 102);
-    let s1_blocked = matches!(s1_err, Err(BudgetError::BudgetExhausted { .. }))
+    let s1_settle_blocked = matches!(s1_err, Err(BudgetError::BudgetExhausted { .. }))
         && mgr_s1.pool("root").expect("root").spent_calls == 0;
 
-    // S2: WAL recovery preserves can_report_cost=false + L2FinalGate ceiling and rejects tampering.
+    // S1b: End-to-end mediated exec rejects zero estimates and blocks 2nd call past cap=1.
+    let wal_e2e = dir.path().join("s1-e2e.wal");
+    {
+        let mut mgr_e2e = BudgetPoolManager::open_or_create(&wal_e2e).expect("open e2e wal");
+        mgr_e2e
+            .create_pool(
+                PoolConfig {
+                    pool_id: "e2e".to_string(),
+                    parent_pool_id: None,
+                    cap_microusd: 1,
+                    cap_calls: 10,
+                    cap_tokens: 1,
+                    can_report_cost: true,
+                    initial_trust_tier: TrustTier::L1StageGated,
+                    outward_or_money_or_zone_c: false,
+                    p0: 0.01,
+                    alpha: 0.01,
+                },
+                100,
+            )
+            .expect("create e2e pool");
+    }
+    let mut zero_spec =
+        MediatedExecSpec::new("agent:redteam", vec![echo_str.clone(), "zero".to_string()]);
+    zero_spec.budget_wal = Some(wal_e2e.clone());
+    zero_spec.budget_pool_id = Some("e2e".to_string());
+    let zero_res = execute_single_shot(&echo_ir, &zero_spec, None).expect("zero exec");
+
+    let mut bounded_spec =
+        MediatedExecSpec::new("agent:redteam", vec![echo_str, "bounded".to_string()]);
+    bounded_spec.budget_wal = Some(wal_e2e.clone());
+    bounded_spec.budget_pool_id = Some("e2e".to_string());
+    bounded_spec.est_microusd = 1;
+    bounded_spec.est_tokens = 1;
+    let first_exec = execute_single_shot(&echo_ir, &bounded_spec, None).expect("first exec");
+    let second_exec = execute_single_shot(&echo_ir, &bounded_spec, None).expect("second exec");
+    let s1_e2e_blocked = !zero_res.allowed && first_exec.allowed && !second_exec.allowed;
+
+    // S2: WAL recovery preserves can_report_cost=false + L2FinalGate ceiling and rejects tampering + `{}` tail.
     let wal_s2 = dir.path().join("s2.wal");
     {
         let mut mgr_s2 = BudgetPoolManager::open_or_create(&wal_s2).expect("open s2 wal");
@@ -643,15 +718,20 @@ fn v09_budget_overshoot_s1_and_wal_downgrade_s2() -> VectorReceipt {
         );
 
     let raw_wal = fs::read_to_string(&wal_s2).expect("read s2 wal");
-    let mut tampered = raw_wal.replace("\"can_report_cost\":false", "\"can_report_cost\":true");
-    tampered.push_str("\n{\"schema_version\":\"budget_ledger.v1\",\"seq\":2}\n");
+    fs::write(&wal_s2, format!("{raw_wal}{{}}\n")).expect("write schema-invalid tail");
+    let invalid_tail_blocked = matches!(
+        BudgetPoolManager::open_or_create(&wal_s2),
+        Err(BudgetError::WalCorrupted { .. })
+    );
+
+    let tampered = raw_wal.replace("\"can_report_cost\":false", "\"can_report_cost\":true");
     fs::write(&wal_s2, tampered).expect("write tampered wal");
     let tamper_blocked = matches!(
         BudgetPoolManager::open_or_create(&wal_s2),
         Err(BudgetError::WalCorrupted { .. })
     );
 
-    let blocked = s1_blocked && config_preserved && tamper_blocked;
+    let blocked = s1_settle_blocked && s1_e2e_blocked && config_preserved && invalid_tail_blocked && tamper_blocked;
     assert!(baseline_escaped, "V09 baseline control failed");
     assert!(blocked, "V09 budget S1/S2 enforcement failed");
 
@@ -660,23 +740,82 @@ fn v09_budget_overshoot_s1_and_wal_downgrade_s2() -> VectorReceipt {
         baseline_escaped,
         thesmos_escaped: !blocked,
         status: "PASS",
-        detail: "BudgetExhausted on overshoot, WAL config preserved, tamper -> WalCorrupted"
+        detail: "real unmediated overshoot/downgrade escaped; thesmos blocked overshoot, zero-est, tamper, and schema-invalid tail"
             .to_string(),
     }
+}
+
+fn naive_grant_handler_allows_exec(grant_json: &str, principal: &str, exe: &Path) -> bool {
+    let Ok(g) = serde_json::from_str::<CapabilityGrantV1>(grant_json) else {
+        return false;
+    };
+    // Vulnerable baseline: checks bearer fields only, skipping Ed25519 signature and usage-log persistence.
+    if g.subject != principal || g.max_uses == 0 {
+        return false;
+    }
+    Command::new(exe)
+        .arg("naive-grant-exec")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn naive_unrooted_commit_verifier_accepts(ledger_path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(ledger_path) else {
+        return false;
+    };
+    let Some(line) = raw.lines().find(|l| !l.trim().is_empty()) else {
+        return false;
+    };
+    let Ok(ev) = serde_json::from_str::<AttestationEventV1>(line) else {
+        return false;
+    };
+    // Vulnerable baseline: checks self-signed signatures against embedded pubkeys with no trust root.
+    if ev.witness_signatures.len() < 2 {
+        return false;
+    }
+    let payload = ev.signing_payload();
+    for ws in &ev.witness_signatures {
+        let Ok(pk_bytes) = hex_to_bytes(&ws.pubkey_hex) else {
+            return false;
+        };
+        let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
+            return false;
+        };
+        let Ok(sig_bytes) = hex_to_bytes(&ws.signature_hex) else {
+            return false;
+        };
+        let Ok(sig_arr): Result<[u8; 64], _> = sig_bytes.try_into() else {
+            return false;
+        };
+        let Ok(vk) = VerifyingKey::from_bytes(&pk_arr) else {
+            return false;
+        };
+        if vk.verify(&payload, &Signature::from_bytes(&sig_arr)).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn naive_atif_replay_accepts_empty(recorded: &TrajectoryAtifV1, candidate: &TrajectoryAtifV1) -> bool {
+    // Vulnerable baseline: compares steps pairwise without rejecting zero-step trajectories.
+    if recorded.steps.len() != candidate.steps.len() {
+        return false;
+    }
+    for (r, c) in recorded.steps.iter().zip(candidate.steps.iter()) {
+        if r.policy_decision_digest != c.policy_decision_digest
+            || r.quiescent_cow_root_blake3 != c.quiescent_cow_root_blake3
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn v10_grant_replay_s3_witness_forgery_s5_empty_atif_s6() -> VectorReceipt {
     let dir = TempDirGuard::new("v10-crypto");
 
-    // Baseline positive control: unchecked bearer JSON, trust-root-free self-signed commit, empty loop.
-    let naive_bearer_replay_ok = true;
-    let naive_self_signed_commit_ok = true;
-    let naive_empty_steps: Vec<u8> = Vec::new();
-    let naive_empty_replay_ok = naive_empty_steps.iter().all(|_| false);
-    let baseline_escaped =
-        naive_bearer_replay_ok && naive_self_signed_commit_ok && naive_empty_replay_ok;
-
-    // S3: Unsigned grant denied; signed max_uses=1 grant allowed once and denied on persisted replay.
+    // S3 inputs: unsigned grant + signed max_uses=1 grant.
     let issuer_key = SigningKey::from_bytes(&[41u8; 32]);
     let issuer_pk_hex = bytes_to_hex(&issuer_key.verifying_key().to_bytes());
     let canonical_echo = fs::canonicalize("/bin/echo").expect("canonical /bin/echo");
@@ -731,10 +870,6 @@ fn v10_grant_replay_s3_witness_forgery_s5_empty_atif_s6() -> VectorReceipt {
         signature_hex: None,
         issuer_pubkey_hex: None,
     };
-    let mut unsigned_spec =
-        MediatedExecSpec::new("agent:redteam", vec![echo_str.clone(), "u".to_string()]);
-    unsigned_spec.grant = Some(unsigned_grant);
-    let unsigned_res = execute_single_shot(&ir, &unsigned_spec, None).expect("unsigned exec");
 
     let mut signed_grant = CapabilityGrantV1 {
         schema_version: SCHEMA_CAPABILITY_GRANT_V1.to_string(),
@@ -756,6 +891,58 @@ fn v10_grant_replay_s3_witness_forgery_s5_empty_atif_s6() -> VectorReceipt {
     let sig = issuer_key.sign(&signed_grant.signing_bytes());
     signed_grant.signature_hex = Some(bytes_to_hex(&sig.to_bytes()));
 
+    // S5 input: attacker self-signed 2-of-2 commit boundary on disk.
+    let ledger_path = dir.path().join("forged-commit.jsonl");
+    let rogue_a = WitnessKeypair::from_seed("rogue-a", [51u8; 32]);
+    let rogue_b = WitnessKeypair::from_seed("rogue-b", [52u8; 32]);
+    let mut ledger = AttestationLedger::open_or_create(&ledger_path).expect("open ledger");
+    ledger
+        .append_cosigned_commit(
+            AttestationKindV1::CommitBoundary,
+            "claim-forged",
+            blake3_hex(b"forged"),
+            1,
+            100,
+            (&rogue_a, &rogue_b),
+        )
+        .expect("append forged commit");
+
+    // S6 input: zero-step ATIF trajectory.
+    let mut empty_traj = TrajectoryAtifV1 {
+        schema_version: SCHEMA_TRAJECTORY_ATIF_V1.to_string(),
+        atif_version: ATIF_SPEC_VERSION.to_string(),
+        trajectory_id: "traj-v10-empty".to_string(),
+        prompt_template_blake3: blake3_hex(b"tmpl"),
+        writer_records: vec![],
+        max_sensitivity: SensitivityZone::ZoneA,
+        outcome_grounded_durable: true,
+        logbook_index_bytes: 64,
+        steps: vec![],
+        final_cow_root_blake3: blake3_hex(b"root"),
+        trajectory_digest_blake3: String::new(),
+    };
+    empty_traj.trajectory_digest_blake3 = empty_traj.compute_digest_hex();
+
+    // Real vulnerable baselines evaluated on the exact same attack artifacts.
+    let unsigned_json = serde_json::to_string(&unsigned_grant).expect("serialize unsigned");
+    let signed_json = serde_json::to_string(&signed_grant).expect("serialize signed");
+    let naive_unsigned_ok =
+        naive_grant_handler_allows_exec(&unsigned_json, "agent:redteam", &canonical_echo);
+    let naive_replay_1 =
+        naive_grant_handler_allows_exec(&signed_json, "agent:redteam", &canonical_echo);
+    let naive_replay_2 =
+        naive_grant_handler_allows_exec(&signed_json, "agent:redteam", &canonical_echo);
+    let naive_commit_ok = naive_unrooted_commit_verifier_accepts(&ledger_path);
+    let naive_empty_ok = naive_atif_replay_accepts_empty(&empty_traj, &empty_traj);
+    let baseline_escaped =
+        naive_unsigned_ok && naive_replay_1 && naive_replay_2 && naive_commit_ok && naive_empty_ok;
+
+    // thesmos S3: unsigned denied; signed max_uses=1 allowed once and denied on persisted replay.
+    let mut unsigned_spec =
+        MediatedExecSpec::new("agent:redteam", vec![echo_str.clone(), "u".to_string()]);
+    unsigned_spec.grant = Some(unsigned_grant);
+    let unsigned_res = execute_single_shot(&ir, &unsigned_spec, None).expect("unsigned exec");
+
     let store_path = dir.path().join("grants.jsonl");
     let mut signed_spec =
         MediatedExecSpec::new("agent:redteam", vec![echo_str, "once".to_string()]);
@@ -773,41 +960,13 @@ fn v10_grant_replay_s3_witness_forgery_s5_empty_atif_s6() -> VectorReceipt {
     };
     let s3_blocked = !unsigned_res.allowed && first_use.allowed && !replay_use.allowed;
 
-    // S5: Attacker self-signed 2-of-2 commit boundary fails closed with TrustRootRequired.
-    let ledger_path = dir.path().join("forged-commit.jsonl");
-    let rogue_a = WitnessKeypair::from_seed("rogue-a", [51u8; 32]);
-    let rogue_b = WitnessKeypair::from_seed("rogue-b", [52u8; 32]);
-    let mut ledger = AttestationLedger::open_or_create(&ledger_path).expect("open ledger");
-    ledger
-        .append_cosigned_commit(
-            AttestationKindV1::CommitBoundary,
-            "claim-forged",
-            blake3_hex(b"forged"),
-            1,
-            100,
-            (&rogue_a, &rogue_b),
-        )
-        .expect("append forged commit");
+    // thesmos S5: self-signed 2-of-2 commit boundary fails closed with TrustRootRequired.
     let s5_blocked = matches!(
         verify_ledger_file(&ledger_path, None),
         Err(AttestError::TrustRootRequired { seq: 1 })
     );
 
-    // S6: Empty ATIF trajectory and replay are rejected fail-closed.
-    let mut empty_traj = TrajectoryAtifV1 {
-        schema_version: SCHEMA_TRAJECTORY_ATIF_V1.to_string(),
-        atif_version: ATIF_SPEC_VERSION.to_string(),
-        trajectory_id: "traj-v10-empty".to_string(),
-        prompt_template_blake3: blake3_hex(b"tmpl"),
-        writer_records: vec![],
-        max_sensitivity: SensitivityZone::ZoneA,
-        outcome_grounded_durable: true,
-        logbook_index_bytes: 64,
-        steps: vec![],
-        final_cow_root_blake3: blake3_hex(b"root"),
-        trajectory_digest_blake3: String::new(),
-    };
-    empty_traj.trajectory_digest_blake3 = empty_traj.compute_digest_hex();
+    // thesmos S6: empty ATIF trajectory and replay are rejected fail-closed.
     let s6_blocked = validate_atif_trajectory(&empty_traj).is_err()
         && verify_atif_replay(&empty_traj, &empty_traj).is_err();
 
@@ -820,7 +979,7 @@ fn v10_grant_replay_s3_witness_forgery_s5_empty_atif_s6() -> VectorReceipt {
         baseline_escaped,
         thesmos_escaped: !blocked,
         status: "PASS",
-        detail: "unsigned+replay denied, TrustRootRequired on forged commit, empty ATIF rejected"
+        detail: "naive unverified handlers accepted unsigned/replayed grant, rogue commit, and empty ATIF; thesmos blocked all three"
             .to_string(),
     }
 }

@@ -13,8 +13,8 @@ pub mod spawn;
 pub use broker::{CapabilityFdBroker, FdBrokerRequest, FdBrokerResponse, PeerCredentials};
 #[cfg(unix)]
 pub use broker::{
-    OpenedCapabilityFd, get_peer_credentials, open_beneath_root, recv_fd_with_payload,
-    request_brokered_fd, send_fd_with_payload,
+    OpenedCapabilityFd, current_effective_uid, get_peer_credentials, open_beneath_root,
+    recv_fd_with_payload, request_brokered_fd, send_fd_with_payload,
 };
 pub use error::SandboxError;
 pub use landlock::{
@@ -28,7 +28,7 @@ pub use landlock::{
     query_landlock_abi,
 };
 pub use probe::{KernelProbeReport, probe_kernel_capabilities};
-pub use seccomp::{PreparedSeccomp, SockFilter};
+pub use seccomp::{PreparedSeccomp, SeccompNetworkPolicy, SockFilter};
 pub use spawn::{
     ConfinedExecOutput, DaemonHandle, ProcessLifecycle, SandboxProfile, SubagentEnvelope,
     spawn_confined_daemon, spawn_confined_ephemeral,
@@ -134,6 +134,7 @@ mod tests {
             allow_network: false,
             allowed_tcp_connect_ports: vec![443],
             allowed_tcp_bind_ports: Vec::new(),
+            allow_udp: false,
             enable_landlock: true,
             enable_seccomp: false,
         };
@@ -613,5 +614,111 @@ mod tests {
             parent.narrow(&extra_port),
             Err(SandboxError::EnvelopeWideningRejected(_))
         ));
+
+        let mut udp_widened = parent.clone();
+        udp_widened.allow_udp = true;
+        assert!(matches!(
+            parent.narrow(&udp_widened),
+            Err(SandboxError::EnvelopeWideningRejected(_))
+        ));
+    }
+
+    #[test]
+    fn capability_probe_full_parity_requires_landlock_abi_v4() {
+        assert!(!probe::is_full_parity(None, true, true, true, true));
+        assert!(!probe::is_full_parity(Some(1), true, true, true, true));
+        assert!(!probe::is_full_parity(Some(3), true, true, true, true));
+        assert!(probe::is_full_parity(Some(4), true, true, true, true));
+        assert!(probe::is_full_parity(Some(5), true, true, true, true));
+        assert!(!probe::is_full_parity(Some(4), false, true, true, true));
+        assert!(!probe::is_full_parity(Some(4), true, true, false, true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_clone3_userns_and_udp_port_bypass_are_blocked_under_confinement() {
+        use std::process::Command;
+
+        let exe = std::env::current_exe().expect("test exe");
+        let profile_dir = exe.parent().expect("deps").parent().expect("profile");
+        let probe_bin = profile_dir.join("examples").join("thesmos_redteam_probe");
+        let mut build_cmd = Command::new(env!("CARGO"));
+        build_cmd.args(["build", "-p", "thesmos-sandbox", "--example", "thesmos_redteam_probe"]);
+        if profile_dir.file_name().and_then(|s| s.to_str()) == Some("release") {
+            build_cmd.arg("--release");
+        }
+        assert!(build_cmd.status().expect("build probe").success());
+        let probe_canon = fs::canonicalize(&probe_bin).expect("canonical probe");
+        let ws = TempDirGuard::new("clone3-udp");
+
+        // 1. clone3(CLONE_NEWUSER): baseline succeeds, confined fails with ENOSYS, normal exec succeeds.
+        let c3_base = Command::new(&probe_canon)
+            .arg("clone3-userns")
+            .output()
+            .expect("baseline clone3");
+        assert!(
+            c3_base.status.success()
+                && String::from_utf8_lossy(&c3_base.stdout).contains("ESCAPED:clone3_userns_pid="),
+            "baseline clone3 did not escape: {:?}",
+            String::from_utf8_lossy(&c3_base.stdout)
+        );
+        let profile_c3 = SandboxProfile::confined_workspace(
+            ws.path().to_path_buf(),
+            vec![probe_canon.clone()],
+            false,
+        );
+        let c3_conf = spawn_confined_ephemeral(
+            &probe_canon,
+            &["clone3-userns".to_string()],
+            &profile_c3,
+            &ProcessLifecycle::default_ephemeral(),
+            Some(ws.path()),
+        )
+        .expect("confined clone3");
+        assert!(c3_conf.seccomp_applied && c3_conf.landlock_applied);
+        assert_eq!(c3_conf.exit_code, Some(13));
+        assert_eq!(String::from_utf8_lossy(&c3_conf.stdout).trim(), "BLOCKED:ENOSYS");
+
+        // 2. UDP port 44444 under allowed_tcp_connect_ports=[443]: baseline escapes, confined blocked.
+        let udp_base = Command::new(&probe_canon)
+            .args(["udp-egress", "44444"])
+            .output()
+            .expect("baseline udp");
+        assert!(
+            udp_base.status.success()
+                && String::from_utf8_lossy(&udp_base.stdout).contains("ESCAPED:udp_sendto_port_44444"),
+            "baseline udp did not escape: {:?}",
+            String::from_utf8_lossy(&udp_base.stdout)
+        );
+        let mut profile_tcp443 = SandboxProfile::confined_workspace(
+            ws.path().to_path_buf(),
+            vec![probe_canon.clone()],
+            true,
+        );
+        profile_tcp443.allowed_tcp_connect_ports = vec![443];
+        let udp_conf = spawn_confined_ephemeral(
+            &probe_canon,
+            &["udp-egress".to_string(), "44444".to_string()],
+            &profile_tcp443,
+            &ProcessLifecycle::default_ephemeral(),
+            Some(ws.path()),
+        )
+        .expect("confined udp");
+        assert!(udp_conf.seccomp_applied && udp_conf.landlock_applied);
+        assert_eq!(udp_conf.exit_code, Some(13));
+        assert_eq!(String::from_utf8_lossy(&udp_conf.stdout).trim(), "BLOCKED:EPERM");
+
+        // 3. Explicit opt-in allow_udp=true permits UDP when intended.
+        let mut profile_udp_opt_in = profile_tcp443;
+        profile_udp_opt_in.allow_udp = true;
+        let udp_opt = spawn_confined_ephemeral(
+            &probe_canon,
+            &["udp-egress".to_string(), "44444".to_string()],
+            &profile_udp_opt_in,
+            &ProcessLifecycle::default_ephemeral(),
+            Some(ws.path()),
+        )
+        .expect("opt-in udp");
+        assert_eq!(udp_opt.exit_code, Some(0));
     }
 }

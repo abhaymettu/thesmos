@@ -12,6 +12,17 @@ pub struct KernelProbeReport {
     pub full_parity: bool,
 }
 
+/// Evaluates whether a kernel probe satisfies full confinement parity (requires Landlock ABI >= 4).
+pub fn is_full_parity(
+    landlock_abi: Option<u32>,
+    seccomp_bpf: bool,
+    openat2: bool,
+    scm_rights: bool,
+    so_peercred: bool,
+) -> bool {
+    landlock_abi.is_some_and(|abi| abi >= 4) && seccomp_bpf && openat2 && scm_rights && so_peercred
+}
+
 /// Probes live kernel support for Landlock, seccomp-BPF, openat2, SCM_RIGHTS, SO_PEERCRED, and BPF LSM.
 pub fn probe_kernel_capabilities() -> KernelProbeReport {
     #[cfg(target_os = "linux")]
@@ -36,14 +47,29 @@ pub fn probe_kernel_capabilities() -> KernelProbeReport {
 mod linux {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
 
+    use crate::broker::{
+        current_effective_uid, get_peer_credentials, recv_fd_with_payload, send_fd_with_payload,
+    };
     use crate::landlock::query_landlock_abi;
     use crate::probe::KernelProbeReport;
+    use crate::seccomp::PreparedSeccomp;
 
     const SYS_OPENAT2: libc::c_long = 437;
     const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
     const RESOLVE_NO_SYMLINKS: u64 = 0x04;
     const RESOLVE_BENEATH: u64 = 0x08;
+
+    #[cfg(target_arch = "x86_64")]
+    const SYS_SECCOMP: libc::c_long = 317;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_SECCOMP: libc::c_long = 277;
+
+    const SECCOMP_GET_ACTION_AVAIL: libc::c_ulong = 2;
+    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
 
     #[repr(C)]
     struct OpenHow {
@@ -58,8 +84,13 @@ mod linux {
         let openat2 = probe_openat2();
         let (scm_rights, so_peercred) = probe_unix_socket_primitives();
         let ebpf_lsm = probe_ebpf_lsm();
-        let full_parity =
-            landlock_abi.is_some() && seccomp_bpf && openat2 && scm_rights && so_peercred;
+        let full_parity = crate::probe::is_full_parity(
+            landlock_abi,
+            seccomp_bpf,
+            openat2,
+            scm_rights,
+            so_peercred,
+        );
 
         KernelProbeReport {
             landlock_abi,
@@ -73,15 +104,46 @@ mod linux {
     }
 
     fn probe_seccomp() -> bool {
-        let proc_has_seccomp = std::fs::read_to_string("/proc/self/status")
-            .map(|body| body.lines().any(|line| line.starts_with("Seccomp:")))
-            .unwrap_or(false);
-        if !proc_has_seccomp {
+        let status = match std::fs::read_to_string("/proc/self/status") {
+            Ok(body) => body,
+            Err(_) => return false,
+        };
+        let has_seccomp = status.lines().any(|line| line.starts_with("Seccomp:"));
+        let has_filters = status.lines().any(|line| line.starts_with("Seccomp_filters:"));
+        if !has_seccomp || !has_filters {
             return false;
         }
         // SAFETY: PR_GET_SECCOMP takes no pointer arguments and reads current thread seccomp mode.
-        let rc = unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) };
-        rc >= 0
+        if unsafe { libc::prctl(libc::PR_GET_SECCOMP, 0, 0, 0, 0) } < 0 {
+            return false;
+        }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            let mut action_errno = SECCOMP_RET_ERRNO;
+            let mut action_allow = SECCOMP_RET_ALLOW;
+            // SAFETY: `action_errno` and `action_allow` are valid pointers to `u32` action values for `SECCOMP_GET_ACTION_AVAIL`.
+            let rc_errno = unsafe {
+                libc::syscall(
+                    SYS_SECCOMP,
+                    SECCOMP_GET_ACTION_AVAIL,
+                    0usize,
+                    (&raw mut action_errno).cast::<c_void>(),
+                )
+            };
+            let rc_allow = unsafe {
+                libc::syscall(
+                    SYS_SECCOMP,
+                    SECCOMP_GET_ACTION_AVAIL,
+                    0usize,
+                    (&raw mut action_allow).cast::<c_void>(),
+                )
+            };
+            rc_errno == 0 && rc_allow == 0 && PreparedSeccomp::compile(false).is_ok()
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            false
+        }
     }
 
     fn probe_openat2() -> bool {
@@ -126,30 +188,45 @@ mod linux {
         if rc != 0 {
             return (false, false);
         }
+        // SAFETY: `fds[0]` and `fds[1]` are newly created valid Unix stream descriptors.
+        let s0 = UnixStream::from(unsafe { OwnedFd::from_raw_fd(fds[0]) });
+        let s1 = UnixStream::from(unsafe { OwnedFd::from_raw_fd(fds[1]) });
 
-        // SAFETY: `libc::ucred` is a POD C struct that is valid when zero-initialized.
-        let mut cred: libc::ucred = unsafe { zeroed() };
-        let mut len = size_of::<libc::ucred>() as libc::socklen_t;
-        // SAFETY: `fds[0]` is a valid AF_UNIX socket and `cred`/`len` match `SO_PEERCRED` ABI.
-        let cred_rc = unsafe {
-            libc::getsockopt(
-                fds[0],
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&raw mut cred).cast::<c_void>(),
-                &raw mut len,
-            )
+        let so_peercred = get_peer_credentials(&s0)
+            .map(|c| c.pid > 0 && c.uid == current_effective_uid())
+            .unwrap_or(false);
+
+        let scm_rights = probe_scm_rights_transfer(&s0, &s1);
+        (scm_rights, so_peercred)
+    }
+
+    fn probe_scm_rights_transfer(sender: &UnixStream, receiver: &UnixStream) -> bool {
+        let mut pipe_fds = [-1 as libc::c_int; 2];
+        // SAFETY: `pipe_fds` is a valid 2-element output array for `pipe2`.
+        if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return false;
+        }
+        // SAFETY: Both pipe descriptors were newly created above and are owned here.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        let _write_fd = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+
+        if send_fd_with_payload(sender, read_fd.as_fd(), b"p").is_err() {
+            return false;
+        }
+        let Ok((payload, received_fd)) = recv_fd_with_payload(receiver, 16) else {
+            return false;
         };
-        let so_peercred =
-            cred_rc == 0 && len == size_of::<libc::ucred>() as libc::socklen_t && cred.pid > 0;
-
-        // SAFETY: Both descriptors were created by `socketpair` above and are closed once.
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
+        if payload != b"p" {
+            return false;
         }
 
-        (true, so_peercred)
+        // SAFETY: `libc::stat` is POD and valid when zero-initialized.
+        let mut st_orig: libc::stat = unsafe { zeroed() };
+        let mut st_recv: libc::stat = unsafe { zeroed() };
+        // SAFETY: Both `read_fd` and `received_fd` are live valid descriptors.
+        let orig_ok = unsafe { libc::fstat(read_fd.as_raw_fd(), &raw mut st_orig) } == 0;
+        let recv_ok = unsafe { libc::fstat(received_fd.as_raw_fd(), &raw mut st_recv) } == 0;
+        orig_ok && recv_ok && st_orig.st_dev == st_recv.st_dev && st_orig.st_ino == st_recv.st_ino
     }
 
     fn probe_ebpf_lsm() -> bool {

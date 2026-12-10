@@ -633,8 +633,8 @@ fn usage() -> String {
   thesmos policy describe --bundle <file> --json
   thesmos policy authority --existing <json|@file> --incoming <json|@file>
   thesmos budget <init|reserve|settle|release|observe|promote> --wal <file> [...]
-  thesmos exec --bundle <file> [--ledger <file>] [--budget-wal <file> --budget-pool <id>] [--grant <file>] [--grant-store <file>] [--sandbox-ro <dir>...] [--sandbox-rw <dir>...] [--allow-network] [--timeout-ms <ms>] -- <cmd> [args...]
-  thesmos mediate --bundle <file> --socket <path> [--max-requests <n>] | mediate call --socket <path> --request <json|@file>
+  thesmos exec --bundle <file> [--ledger <file>] [--budget-wal <file> --budget-pool <id> --est-microusd <u64> --est-tokens <u64>] [--grant <file>] [--grant-store <file>] [--sandbox-ro <dir>...] [--sandbox-rw <dir>...] [--allow-network] [--timeout-ms <ms>] -- <cmd> [args...]
+  thesmos mediate --bundle <file> --socket <path> [--max-requests <n>] [--expected-uid <uid> | --allow-any-uid] | mediate call --socket <path> --request <json|@file>
   thesmos attest verify --ledger <file> [--trusted-witness <hex>...] [--trusted-witnesses <file>] | --atif <file> [--candidate <file>]
   thesmos capabilities --json"
         .to_string()
@@ -825,6 +825,10 @@ mod tests {
             wal_path.display().to_string(),
             s("--budget-pool"),
             s("worker"),
+            s("--est-microusd"),
+            s("100"),
+            s("--est-tokens"),
+            s("10"),
             s("--"),
             s("/bin/echo"),
             s("should-be-denied"),

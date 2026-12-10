@@ -1,4 +1,16 @@
 use crate::error::SandboxError;
+use crate::spawn::SandboxProfile;
+
+/// Network socket restriction mode enforced by the static seccomp-BPF filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeccompNetworkPolicy {
+    /// Block all non-`AF_UNIX` `socket()` domains (`allow_network = false`).
+    DenyAllIp,
+    /// Allow `AF_UNIX` plus `AF_INET`/`AF_INET6` `SOCK_STREAM` (TCP) only; deny UDP/RAW/other sockets.
+    TcpOnlyIp,
+    /// Allow network sockets without protocol restriction (`allow_network = true` without TCP-only narrowing, or explicit `allow_udp = true`).
+    AllowAll,
+}
 
 /// Classic BPF instruction matching `struct sock_filter` in `linux/filter.h`.
 #[repr(C)]
@@ -19,15 +31,44 @@ pub struct PreparedSeccomp {
 impl PreparedSeccomp {
     /// Compiles the static seccomp-BPF policy for the current Linux architecture before `fork()`.
     pub fn compile(allow_network: bool) -> Result<Self, SandboxError> {
+        let net_policy = if allow_network {
+            SeccompNetworkPolicy::AllowAll
+        } else {
+            SeccompNetworkPolicy::DenyAllIp
+        };
+        Self::compile_with_network_policy(net_policy)
+    }
+
+    /// Compiles the static seccomp-BPF policy derived from a `SandboxProfile`.
+    /// When `allow_network` is true and TCP ports are narrowed without `allow_udp`,
+    /// UDP and non-TCP IP sockets are denied fail-closed.
+    pub fn compile_for_profile(profile: &SandboxProfile) -> Result<Self, SandboxError> {
+        let net_policy = if !profile.allow_network {
+            SeccompNetworkPolicy::DenyAllIp
+        } else if (!profile.allowed_tcp_connect_ports.is_empty()
+            || !profile.allowed_tcp_bind_ports.is_empty())
+            && !profile.allow_udp
+        {
+            SeccompNetworkPolicy::TcpOnlyIp
+        } else {
+            SeccompNetworkPolicy::AllowAll
+        };
+        Self::compile_with_network_policy(net_policy)
+    }
+
+    /// Compiles the static seccomp-BPF policy for an explicit `SeccompNetworkPolicy`.
+    pub fn compile_with_network_policy(
+        net_policy: SeccompNetworkPolicy,
+    ) -> Result<Self, SandboxError> {
         #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             Ok(Self {
-                filters: linux::build_filter(allow_network),
+                filters: linux::build_filter(net_policy),
             })
         }
         #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
         {
-            let _ = allow_network;
+            let _ = net_policy;
             Err(SandboxError::UnsupportedPlatform(
                 "seccomp-BPF filter is only supported on Linux x86_64 and aarch64".to_string(),
             ))
@@ -64,7 +105,7 @@ impl PreparedSeccomp {
 mod linux {
     use std::ffi::c_void;
 
-    use crate::seccomp::SockFilter;
+    use crate::seccomp::{SeccompNetworkPolicy, SockFilter};
 
     #[repr(C)]
     struct SockFprog {
@@ -73,6 +114,8 @@ mod linux {
     }
 
     const BPF_LD: u16 = 0x00;
+    const BPF_ALU: u16 = 0x04;
+    const BPF_AND: u16 = 0x50;
     const BPF_W: u16 = 0x00;
     const BPF_ABS: u16 = 0x20;
     const BPF_JMP: u16 = 0x05;
@@ -88,15 +131,25 @@ mod linux {
     const OFFSET_NR: u32 = 0;
     const OFFSET_ARCH: u32 = 4;
     const OFFSET_ARG0_LO: u32 = 16;
+    const OFFSET_ARG1_LO: u32 = 24;
+    const OFFSET_ARG2_LO: u32 = 32;
 
-    const CLONE_NEWUSER: u32 = 0x1000_0000;
+    // All legacy clone(2) namespace creation flags (NEWNS|NEWCGROUP|NEWUTS|NEWIPC|NEWUSER|NEWPID|NEWNET).
+    const CLONE_NEW_MASK: u32 = 0x7e02_0000;
     const AF_UNIX_U32: u32 = 1;
+    const AF_INET_U32: u32 = 2;
+    const AF_INET6_U32: u32 = 10;
+    const SOCK_TYPE_MASK: u32 = 0x0000_00ff;
+    const SOCK_STREAM_U32: u32 = 1;
+    const IPPROTO_IP_U32: u32 = 0;
+    const IPPROTO_TCP_U32: u32 = 6;
 
     #[cfg(target_arch = "x86_64")]
     mod arch {
         pub(super) const AUDIT_ARCH: u32 = 0xC000_003E;
         pub(super) const SYS_SECCOMP: libc::c_long = 317;
         pub(super) const SYS_CLONE: u32 = 56;
+        pub(super) const SYS_CLONE3: u32 = 435;
         pub(super) const SYS_SOCKET: u32 = 41;
 
         pub(super) const BLOCKED_SYSCALLS: &[u32] = &[
@@ -131,6 +184,7 @@ mod linux {
         pub(super) const AUDIT_ARCH: u32 = 0xC000_00B7;
         pub(super) const SYS_SECCOMP: libc::c_long = 277;
         pub(super) const SYS_CLONE: u32 = 220;
+        pub(super) const SYS_CLONE3: u32 = 435;
         pub(super) const SYS_SOCKET: u32 = 198;
 
         pub(super) const BLOCKED_SYSCALLS: &[u32] = &[
@@ -173,9 +227,10 @@ mod linux {
         SockFilter { code, jt, jf, k }
     }
 
-    pub(super) fn build_filter(allow_network: bool) -> Vec<SockFilter> {
+    pub(super) fn build_filter(net_policy: SeccompNetworkPolicy) -> Vec<SockFilter> {
         let deny = SECCOMP_RET_ERRNO | (libc::EPERM as u32 & 0xffff);
-        let mut insns = Vec::with_capacity(arch::BLOCKED_SYSCALLS.len() + 18);
+        let enosys = SECCOMP_RET_ERRNO | (libc::ENOSYS as u32 & 0xffff);
+        let mut insns = Vec::with_capacity(arch::BLOCKED_SYSCALLS.len() + 32);
 
         // Verify syscall ABI architecture matches host.
         insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARCH));
@@ -195,20 +250,43 @@ mod linux {
         }
         insns.push(bpf_stmt(BPF_RET | BPF_K, deny));
 
-        // Conditional block on clone(flags, ...): deny CLONE_NEWUSER while allowing normal threads/forks.
+        // Return ENOSYS on clone3 so glibc falls back to clone(2) where namespace flags are blocked.
+        insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch::SYS_CLONE3, 0, 1));
+        insns.push(bpf_stmt(BPF_RET | BPF_K, enosys));
+
+        // Conditional block on clone(flags, ...): deny namespace flags while allowing normal threads/forks.
         insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch::SYS_CLONE, 0, 4));
         insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_LO));
-        insns.push(bpf_jump(BPF_JMP | BPF_JSET | BPF_K, CLONE_NEWUSER, 0, 1));
+        insns.push(bpf_jump(BPF_JMP | BPF_JSET | BPF_K, CLONE_NEW_MASK, 0, 1));
         insns.push(bpf_stmt(BPF_RET | BPF_K, deny));
         insns.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
 
-        // When network is disallowed, restrict socket(domain, ...) to AF_UNIX for mediator IPC.
-        if !allow_network {
-            insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch::SYS_SOCKET, 0, 4));
-            insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_LO));
-            insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX_U32, 1, 0));
-            insns.push(bpf_stmt(BPF_RET | BPF_K, deny));
-            insns.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+        match net_policy {
+            SeccompNetworkPolicy::DenyAllIp => {
+                // Restrict socket(domain, ...) strictly to AF_UNIX for mediator IPC.
+                insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch::SYS_SOCKET, 0, 4));
+                insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_LO));
+                insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX_U32, 1, 0));
+                insns.push(bpf_stmt(BPF_RET | BPF_K, deny));
+                insns.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+            }
+            SeccompNetworkPolicy::TcpOnlyIp => {
+                // Allow AF_UNIX unconditionally; allow AF_INET/AF_INET6 only for TCP (SOCK_STREAM, proto 0|TCP).
+                insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, arch::SYS_SOCKET, 0, 12));
+                insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG0_LO));
+                insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AF_UNIX_U32, 9, 0));
+                insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AF_INET_U32, 1, 0));
+                insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6_U32, 0, 6));
+                insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG1_LO));
+                insns.push(bpf_stmt(BPF_ALU | BPF_AND | BPF_K, SOCK_TYPE_MASK));
+                insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, SOCK_STREAM_U32, 0, 3));
+                insns.push(bpf_stmt(BPF_LD | BPF_W | BPF_ABS, OFFSET_ARG2_LO));
+                insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_IP_U32, 2, 0));
+                insns.push(bpf_jump(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_TCP_U32, 1, 0));
+                insns.push(bpf_stmt(BPF_RET | BPF_K, deny));
+                insns.push(bpf_stmt(BPF_RET | BPF_K, SECCOMP_RET_ALLOW));
+            }
+            SeccompNetworkPolicy::AllowAll => {}
         }
 
         // Default allow for all remaining syscalls.
@@ -316,6 +394,21 @@ mod linux {
                 return 13;
             }
 
+            // 3b. clone3(CLONE_NEWUSER) must return ENOSYS so glibc falls back to clone(2).
+            let mut clone3_args = [0u64; 11];
+            clone3_args[0] = libc::CLONE_NEWUSER as u64;
+            // SAFETY: `clone3` is intercepted by seccomp before execution and returns ENOSYS.
+            let r_clone3 = unsafe {
+                libc::syscall(
+                    i64::from(arch::SYS_CLONE3),
+                    clone3_args.as_ptr(),
+                    std::mem::size_of_val(&clone3_args),
+                )
+            };
+            if r_clone3 != -1 || errno_of_last() != libc::ENOSYS {
+                return 18;
+            }
+
             // 4. socket(AF_INET, ...) must fail with EPERM when allow_network == false.
             // SAFETY: Standard socket syscall intercepted by seccomp.
             let r_inet = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
@@ -355,6 +448,83 @@ mod linux {
                 return 17;
             }
 
+            0
+        }
+
+        #[test]
+        fn seccomp_tcp_only_blocks_udp_and_raw_while_allowing_tcp_and_unix() {
+            let compiled = crate::seccomp::PreparedSeccomp::compile_with_network_policy(
+                SeccompNetworkPolicy::TcpOnlyIp,
+            )
+            .expect("compile tcp-only");
+
+            // SAFETY: Forked child runs only async-signal-safe syscalls and exits via `_exit`.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork failed");
+            if pid == 0 {
+                let code = run_tcp_only_probes(&compiled);
+                // SAFETY: `_exit` terminates forked child cleanly.
+                unsafe {
+                    libc::_exit(code);
+                }
+            }
+
+            let mut status: libc::c_int = 0;
+            // SAFETY: Wait on direct child created above.
+            assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+            assert!(libc::WIFEXITED(status), "child terminated abnormally");
+            assert_eq!(
+                libc::WEXITSTATUS(status),
+                0,
+                "tcp-only seccomp probe failed with code {}",
+                libc::WEXITSTATUS(status)
+            );
+        }
+
+        fn run_tcp_only_probes(compiled: &crate::seccomp::PreparedSeccomp) -> i32 {
+            if compiled.apply_in_child().is_err() {
+                return 20;
+            }
+            // UDP IPv4 denied with EPERM
+            // SAFETY: Standard socket syscall intercepted by seccomp.
+            let r_udp4 = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+            if r_udp4 != -1 || errno_of_last() != libc::EPERM {
+                return 21;
+            }
+            // UDP IPv6 denied with EPERM
+            // SAFETY: Standard socket syscall intercepted by seccomp.
+            let r_udp6 =
+                unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+            if r_udp6 != -1 || errno_of_last() != libc::EPERM {
+                return 22;
+            }
+            // RAW socket denied with EPERM
+            // SAFETY: Standard socket syscall intercepted by seccomp.
+            let r_raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_RAW, 0) };
+            if r_raw != -1 || errno_of_last() != libc::EPERM {
+                return 23;
+            }
+            // TCP IPv4 (with SOCK_CLOEXEC) allowed
+            // SAFETY: Standard TCP socket syscall allowed by filter.
+            let r_tcp4 =
+                unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+            if r_tcp4 < 0 {
+                return 24;
+            }
+            // SAFETY: `r_tcp4` is a valid fd opened above.
+            unsafe {
+                libc::close(r_tcp4);
+            }
+            // AF_UNIX allowed
+            // SAFETY: Standard AF_UNIX socket allowed by filter.
+            let r_unix = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+            if r_unix < 0 {
+                return 25;
+            }
+            // SAFETY: `r_unix` is a valid fd opened above.
+            unsafe {
+                libc::close(r_unix);
+            }
             0
         }
     }

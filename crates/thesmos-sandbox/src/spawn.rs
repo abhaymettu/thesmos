@@ -36,6 +36,8 @@ pub struct SandboxProfile {
     pub allowed_tcp_connect_ports: Vec<u16>,
     #[serde(default)]
     pub allowed_tcp_bind_ports: Vec<u16>,
+    #[serde(default)]
+    pub allow_udp: bool,
     pub enable_landlock: bool,
     pub enable_seccomp: bool,
 }
@@ -65,6 +67,7 @@ impl SandboxProfile {
             allow_network,
             allowed_tcp_connect_ports: Vec::new(),
             allowed_tcp_bind_ports: Vec::new(),
+            allow_udp: false,
             enable_landlock: true,
             enable_seccomp: true,
         }
@@ -99,6 +102,11 @@ fn check_boolean_narrowing(
     if child.allow_network && !parent.allow_network {
         return Err(SandboxError::EnvelopeWideningRejected(
             "child cannot enable allow_network when parent forbids network".to_string(),
+        ));
+    }
+    if child.allow_udp && !parent.allow_udp {
+        return Err(SandboxError::EnvelopeWideningRejected(
+            "child cannot enable allow_udp when parent forbids UDP".to_string(),
         ));
     }
     if parent.enable_landlock && !child.enable_landlock {
@@ -510,7 +518,7 @@ fn build_confined_command(
             None
         };
         let prepared_seccomp = if sandbox.enable_seccomp {
-            Some(PreparedSeccomp::compile(sandbox.allow_network)?)
+            Some(PreparedSeccomp::compile_for_profile(sandbox)?)
         } else {
             None
         };

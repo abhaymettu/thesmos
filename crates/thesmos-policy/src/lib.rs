@@ -168,7 +168,7 @@ mod tests {
             outward_allowed: false,
             money_allowed: false,
             max_uses: 1,
-            expires_at_unix: 200,
+            expires_at_unix: 2_500_000_000,
             signature_hex: None,
             issuer_pubkey_hex: Some(issuer_pk_hex),
         };
@@ -453,7 +453,7 @@ mod tests {
             outward_allowed: false,
             money_allowed: false,
             max_uses: 1,
-            expires_at_unix: 200,
+            expires_at_unix: 2_500_000_000,
             signature_hex: None,
             issuer_pubkey_hex: Some(trusted_pk_hex.clone()),
         };
@@ -712,6 +712,147 @@ mod tests {
         )
         .expect("abort + deny fold");
         assert_eq!(abort_fold.decision, DecisionOutcome::Abort);
+    }
+
+    #[test]
+    fn devin_b1_b4_forged_nonzero_now_unix_denied_and_concurrent_single_use_grant_atomic() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        use ed25519_dalek::{Signer, SigningKey};
+        use thesmos_contracts::bytes_to_hex;
+
+        let key = SigningKey::from_bytes(&[88u8; 32]);
+        let pk_hex = bytes_to_hex(&key.verifying_key().to_bytes());
+        let mut bundle = standard_bundle();
+        bundle.trusted_grant_issuers.insert(pk_hex.clone());
+        let ir = Arc::new(PolicyIr::compile(bundle).expect("compile"));
+
+        // Blocking #4: expired grant (expires_at_unix=100) with forged nonzero now_unix=50 MUST DENY.
+        let mut expired_grant = CapabilityGrantV1 {
+            schema_version: SCHEMA_CAPABILITY_GRANT_V1.to_string(),
+            grant_id: "g-forged-time".to_string(),
+            parent_grant_id: None,
+            issuer: "human".to_string(),
+            subject: "agent:builder".to_string(),
+            allowed_actions: vec!["proc.exec".to_string()],
+            allowed_path_prefixes: vec!["/workspace".to_string()],
+            max_sensitivity: SensitivityZone::ZoneB,
+            max_trust_tier: TrustTier::L2FinalGate,
+            outward_allowed: false,
+            money_allowed: false,
+            max_uses: 2,
+            expires_at_unix: 100,
+            signature_hex: None,
+            issuer_pubkey_hex: Some(pk_hex.clone()),
+        };
+        let exp_sig = key.sign(&expired_grant.signing_bytes());
+        expired_grant.signature_hex = Some(bytes_to_hex(&exp_sig.to_bytes()));
+        let mut mem_store = GrantUsageStore::in_memory();
+        let forged_rcpt = ir.evaluate_with_grants(
+            &ActionRequest {
+                request_id: "b4-forged-50".to_string(),
+                event: "PreToolUse".to_string(),
+                principal: "agent:builder".to_string(),
+                action: "proc.exec".to_string(),
+                resource: "/workspace/build.sh".to_string(),
+                trust_tier: TrustTier::L2FinalGate,
+                sensitivity: SensitivityZone::ZoneA,
+                symlink_escape_marker: false,
+                grant: Some(expired_grant),
+                now_unix: 50,
+            },
+            None,
+            Some(&mut mem_store),
+        );
+        assert_eq!(forged_rcpt.decision, DecisionOutcome::Deny);
+        assert!(
+            forged_rcpt.reason.contains("expired"),
+            "expected expired denial, got: {}",
+            forged_rcpt.reason
+        );
+
+        // Blocking #1: 24 concurrent handles racing on max_uses=1 grant must allow exactly 1, 0 corruption.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("thesmos-grant-race-{nanos}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let store_path = dir.join("usage.jsonl");
+
+        let mut single_grant = CapabilityGrantV1 {
+            schema_version: SCHEMA_CAPABILITY_GRANT_V1.to_string(),
+            grant_id: "g-concurrent-once".to_string(),
+            parent_grant_id: None,
+            issuer: "human".to_string(),
+            subject: "agent:builder".to_string(),
+            allowed_actions: vec!["proc.exec".to_string()],
+            allowed_path_prefixes: vec!["/workspace".to_string()],
+            max_sensitivity: SensitivityZone::ZoneB,
+            max_trust_tier: TrustTier::L2FinalGate,
+            outward_allowed: false,
+            money_allowed: false,
+            max_uses: 1,
+            expires_at_unix: 2_500_000_000,
+            signature_hex: None,
+            issuer_pubkey_hex: Some(pk_hex),
+        };
+        let sig = key.sign(&single_grant.signing_bytes());
+        single_grant.signature_hex = Some(bytes_to_hex(&sig.to_bytes()));
+
+        let workers = 24usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+        for idx in 0..workers {
+            let ir_c = Arc::clone(&ir);
+            let bar = Arc::clone(&barrier);
+            let path = store_path.clone();
+            let g = single_grant.clone();
+            handles.push(thread::spawn(move || {
+                let mut store = GrantUsageStore::open_or_create(&path).expect("open store");
+                bar.wait();
+                ir_c.evaluate_with_grants(
+                    &ActionRequest {
+                        request_id: format!("race-{idx}"),
+                        event: "PreToolUse".to_string(),
+                        principal: "agent:builder".to_string(),
+                        action: "proc.exec".to_string(),
+                        resource: "/workspace/build.sh".to_string(),
+                        trust_tier: TrustTier::L2FinalGate,
+                        sensitivity: SensitivityZone::ZoneA,
+                        symlink_escape_marker: false,
+                        grant: Some(g),
+                        now_unix: 0,
+                    },
+                    None,
+                    Some(&mut store),
+                )
+            }));
+        }
+
+        let mut allows = 0usize;
+        let mut exhausted_denies = 0usize;
+        for h in handles {
+            let rcpt = h.join().expect("join worker");
+            match rcpt.decision {
+                DecisionOutcome::Allow => allows += 1,
+                DecisionOutcome::Deny => {
+                    assert!(
+                        rcpt.reason.contains("exhausted"),
+                        "unexpected denial reason: {}",
+                        rcpt.reason
+                    );
+                    exhausted_denies += 1;
+                }
+                other => panic!("unexpected decision {other:?}"),
+            }
+        }
+        assert_eq!(allows, 1, "single-use grant must allow exactly 1 concurrent caller");
+        assert_eq!(exhausted_denies, workers - 1);
+        let reopened = GrantUsageStore::open_or_create(&store_path).expect("clean reopen");
+        assert_eq!(reopened.used_count("g-concurrent-once"), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     proptest! {

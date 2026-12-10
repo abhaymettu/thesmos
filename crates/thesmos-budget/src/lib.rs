@@ -721,4 +721,73 @@ mod tests {
         let _ = std::fs::remove_file(&wal);
         let _ = std::fs::remove_file(wal.with_extension("lock"));
     }
+
+    #[test]
+    fn devin_b2_add_a_concurrent_reserve_storm_and_schema_invalid_wal_tail_fail_closed() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        // Additional A: complete-but-schema-invalid JSON tails MUST fail closed with WalCorrupted.
+        let tail_wal = temp_wal_path("schema-invalid-tail");
+        {
+            let mut mgr = BudgetPoolManager::open_or_create(&tail_wal).expect("open");
+            mgr.create_pool(simple_pool_config("root"), 100)
+                .expect("create");
+        }
+        let valid_content = std::fs::read_to_string(&tail_wal).expect("read valid wal");
+        for bad_tail in ["{}\n", "{\"seq\":2}\n", "[]\n", "CORRUPT_LINE\n"] {
+            std::fs::write(&tail_wal, format!("{valid_content}{bad_tail}")).expect("write bad tail");
+            let res = BudgetPoolManager::open_or_create(&tail_wal);
+            assert!(
+                matches!(res, Err(BudgetError::WalCorrupted { .. })),
+                "tail {bad_tail:?} MUST fail closed with WalCorrupted, got {res:?}"
+            );
+            // File must NOT have been silently truncated.
+            let after = std::fs::read_to_string(&tail_wal).expect("read after");
+            assert_eq!(after, format!("{valid_content}{bad_tail}"));
+        }
+        let _ = std::fs::remove_file(&tail_wal);
+        let _ = std::fs::remove_file(format!("{}.lock", tail_wal.display()));
+
+        // Blocking #2 (Plain #14): 32 concurrent BudgetPoolManager handles racing on cap_calls=1.
+        let race_wal = temp_wal_path("concurrent-race");
+        {
+            let mut init = BudgetPoolManager::open_or_create(&race_wal).expect("init open");
+            let mut cfg = simple_pool_config("worker");
+            cfg.cap_calls = 1;
+            init.create_pool(cfg, 100).expect("create pool");
+        }
+        let workers = 32usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let mut handles = Vec::with_capacity(workers);
+        for i in 0..workers {
+            let wal = race_wal.clone();
+            let bar = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let mut mgr = BudgetPoolManager::open_or_create(&wal).expect("worker open");
+                bar.wait();
+                mgr.reserve("worker", &format!("lease-{i}"), 10, 1, 10, 101)
+            }));
+        }
+
+        let mut reserved = 0usize;
+        let mut exhausted = 0usize;
+        for h in handles {
+            match h.join().expect("join") {
+                Ok(lease) => {
+                    assert_eq!(lease.lease_epoch, 1);
+                    reserved += 1;
+                }
+                Err(BudgetError::BudgetExhausted { .. }) => exhausted += 1,
+                Err(other) => panic!("unexpected WAL/lock error under concurrency: {other}"),
+            }
+        }
+        assert_eq!(reserved, 1, "cap_calls=1 must allow exactly 1 concurrent reservation");
+        assert_eq!(exhausted, workers - 1);
+
+        let reopened = BudgetPoolManager::open_or_create(&race_wal).expect("clean reopen");
+        assert_eq!(reopened.pool("worker").expect("worker").reserved_calls, 1);
+        let _ = std::fs::remove_file(&race_wal);
+        let _ = std::fs::remove_file(format!("{}.lock", race_wal.display()));
+    }
 }

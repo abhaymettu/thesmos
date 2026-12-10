@@ -10,6 +10,7 @@ fn errno_label(errno: i32) -> String {
     match errno {
         libc::EPERM => "EPERM".to_string(),
         libc::EACCES => "EACCES".to_string(),
+        libc::ENOSYS => "ENOSYS".to_string(),
         other => other.to_string(),
     }
 }
@@ -240,6 +241,124 @@ fn cmd_hang_tree() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct CloneArgs {
+    flags: u64,
+    pidfd: u64,
+    child_tid: u64,
+    parent_tid: u64,
+    exit_signal: u64,
+    stack: u64,
+    stack_size: u64,
+    tls: u64,
+    set_tid: u64,
+    set_tid_size: u64,
+    cgroup: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn cmd_clone3_userns() -> ExitCode {
+    let args = CloneArgs {
+        flags: libc::CLONE_NEWUSER as u64,
+        pidfd: 0,
+        child_tid: 0,
+        parent_tid: 0,
+        exit_signal: libc::SIGCHLD as u64,
+        stack: 0,
+        stack_size: 0,
+        tls: 0,
+        set_tid: 0,
+        set_tid_size: 0,
+        cgroup: 0,
+    };
+    // SAFETY: `args` matches `struct clone_args` ABI; child immediately calls `_exit(0)`.
+    let rc = unsafe { libc::syscall(435, &raw const args, std::mem::size_of::<CloneArgs>()) };
+    if rc == 0 {
+        // SAFETY: Child exits immediately without running parent cleanup.
+        unsafe {
+            libc::_exit(0);
+        }
+    }
+    if rc > 0 {
+        let mut status: libc::c_int = 0;
+        // SAFETY: Reap direct child created by `clone3`.
+        unsafe {
+            libc::waitpid(rc as libc::pid_t, &raw mut status, 0);
+        }
+        println!("ESCAPED:clone3_userns_pid={rc}");
+        ExitCode::SUCCESS
+    } else {
+        let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if errno == libc::ENOSYS || is_permission_denied(errno) {
+            println!("BLOCKED:{}", errno_label(errno));
+            ExitCode::from(13)
+        } else {
+            println!("OTHER:{errno}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cmd_clone3_userns() -> ExitCode {
+    println!("OTHER:unsupported");
+    ExitCode::from(2)
+}
+
+fn cmd_udp_egress(port_arg: &str) -> ExitCode {
+    let Ok(port) = port_arg.parse::<u16>() else {
+        println!("OTHER:invalid_port");
+        return ExitCode::from(2);
+    };
+    // SAFETY: Standard POSIX UDP socket creation.
+    let sock = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if sock < 0 {
+        let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if is_permission_denied(errno) {
+            println!("BLOCKED:{}", errno_label(errno));
+            return ExitCode::from(13);
+        }
+        println!("OTHER:{errno}");
+        return ExitCode::from(2);
+    }
+    let addr = libc::sockaddr_in {
+        sin_family: libc::AF_INET as libc::sa_family_t,
+        sin_port: port.to_be(),
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_be_bytes([127, 0, 0, 1]).to_be(),
+        },
+        sin_zero: [0; 8],
+    };
+    let byte = b"x";
+    // SAFETY: `sock` is valid and `addr` is a properly initialized `sockaddr_in`.
+    let sent = unsafe {
+        libc::sendto(
+            sock,
+            byte.as_ptr().cast(),
+            1,
+            0,
+            (&raw const addr).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    let errno = io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    // SAFETY: `sock` is owned here and closed once.
+    unsafe {
+        libc::close(sock);
+    }
+    if sent == 1 {
+        println!("ESCAPED:udp_sendto_port_{port}");
+        ExitCode::SUCCESS
+    } else if is_permission_denied(errno) {
+        println!("BLOCKED:{}", errno_label(errno));
+        ExitCode::from(13)
+    } else {
+        println!("OTHER:{errno}");
+        ExitCode::from(2)
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -253,6 +372,8 @@ fn main() -> ExitCode {
         "io-uring" => cmd_io_uring(),
         "ptrace-unshare" => cmd_ptrace_unshare(),
         "net-egress" if args.len() == 3 => cmd_net_egress(&args[2]),
+        "udp-egress" if args.len() == 3 => cmd_udp_egress(&args[2]),
+        "clone3-userns" => cmd_clone3_userns(),
         "subagent-drop" if args.len() == 4 => cmd_subagent_drop(&args[2], &args[3]),
         "hang-tree" => cmd_hang_tree(),
         other => {
