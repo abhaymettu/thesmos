@@ -15,6 +15,9 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99.1"
 license = "MIT OR Apache-2.0"
+description = "Lean Rust OS-confinement, reference-monitor, budget-supervision, and cryptographic attestation kernel"
+keywords = ["sandbox", "landlock", "seccomp", "policy", "attestation"]
+categories = ["os::linux-apis", "command-line-utilities", "cryptography"]
 
 [workspace.dependencies]
 blake3 = "1.8.9"

@@ -1,6 +1,6 @@
 # WONTFIX — Explicit Non-Goals
 
-`thesmos` is a lean, zero-unsafe Rust reference-monitor and attestation kernel (`<= 5.0 ms` p99 cold-start, `<= 2.0 MiB` stripped binary, zero resident daemons required for H2 mode). The following features are permanently excluded from this repository:
+`thesmos` is a lean Rust reference-monitor, OS-confinement, and attestation kernel (`<= 5.0 ms` p99 cold-start, `<= 2.0 MiB` stripped binary, zero resident daemons required for H2 mode). The following features are permanently excluded from this repository:
 
 1. **No LLM-in-the-loop mediation:** Policy evaluation, hook folds, budget reservations, and attestation verification are 100% deterministic.
 2. **No Postgres / pgvector / remote vector database backend:** Durability relies strictly on local append-only fsync-backed WAL and hash-chained logs.

@@ -1316,7 +1316,7 @@ impl BudgetPoolManager {
 }
 
 fn is_valid_wal_id(s: &str) -> bool {
-    (s.len() == 32 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn is_torn_json_tail(trimmed: &str) -> bool {

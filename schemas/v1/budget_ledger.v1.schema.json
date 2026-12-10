@@ -10,6 +10,21 @@
   ],
   "properties": {
     "schema_version": { "const": "budget_ledger.v1" },
-    "op": { "enum": ["init_pool", "reserve", "settle", "release", "demote_trust", "human_promote_trust"] }
+    "wal_id": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{64}$",
+      "description": "CSPRNG 256-bit ledger identity emitted on seq 1 and bound into metered settlement proofs."
+    },
+    "op": {
+      "enum": [
+        "init_pool",
+        "reserve",
+        "settle",
+        "release",
+        "observe_outcome",
+        "demote_trust",
+        "human_promote_trust"
+      ]
+    }
   }
 }

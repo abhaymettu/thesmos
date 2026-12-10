@@ -1235,4 +1235,33 @@ mod tests {
         );
         assert_eq!(before, after, "R3-4: victim hardlink must not be mutated");
     }
+
+    #[test]
+    fn h4_1_rejects_32_hex_wal_id_requires_64_hex() {
+        let wal = temp_wal_path("h4-1");
+        let dir = wal.parent().expect("parent").to_path_buf();
+        {
+            let mut mgr = BudgetPoolManager::open_or_create(&wal).expect("open wal");
+            mgr.create_pool(simple_pool_config("p"), 100).expect("create pool");
+            assert_eq!(mgr.wal_id().len(), 64);
+        }
+
+        // Rewrite seq-1 record with a 32-hex truncated wal_id and recompute its hash.
+        let raw = std::fs::read_to_string(&wal).expect("read wal");
+        let mut entry: thesmos_contracts::BudgetLedgerEntryV1 =
+            serde_json::from_str(raw.lines().next().expect("seq 1")).expect("parse seq 1");
+        let orig_wal_id = entry.wal_id.clone().expect("seq 1 wal_id");
+        assert_eq!(orig_wal_id.len(), 64);
+        entry.wal_id = Some(orig_wal_id[..32].to_string());
+        entry.entry_hash_blake3 = entry.compute_hash_hex();
+        let line = serde_json::to_string(&entry).expect("serialize");
+        std::fs::write(&wal, format!("{line}\n")).expect("rewrite wal");
+
+        let reopened = BudgetPoolManager::open_or_create(&wal);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(reopened, Err(BudgetError::WalCorrupted { seq: 1, .. })),
+            "H4-1: 32-hex wal_id must fail closed with WalCorrupted(seq=1), got {reopened:?}"
+        );
+    }
 }

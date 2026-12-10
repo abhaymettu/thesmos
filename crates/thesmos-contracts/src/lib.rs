@@ -413,4 +413,38 @@ mod tests {
         sub_alpha.alpha = 1e-309;
         assert!(sub_alpha.validate().is_err());
     }
+
+    #[test]
+    fn h4_3_budget_ledger_schema_matches_wal_id_and_ops() {
+        let schema_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schemas/v1/budget_ledger.v1.schema.json");
+        let raw = std::fs::read_to_string(&schema_path).expect("read budget_ledger schema");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&raw).expect("parse budget_ledger schema");
+        let wal_pattern = parsed["properties"]["wal_id"]["pattern"]
+            .as_str()
+            .expect("wal_id pattern present");
+        assert_eq!(wal_pattern, "^[0-9a-fA-F]{64}$");
+
+        let ops: Vec<&str> = parsed["properties"]["op"]["enum"]
+            .as_array()
+            .expect("op enum array")
+            .iter()
+            .map(|v| v.as_str().expect("op enum string"))
+            .collect();
+        for expected_op in [
+            "init_pool",
+            "reserve",
+            "settle",
+            "release",
+            "observe_outcome",
+            "demote_trust",
+            "human_promote_trust",
+        ] {
+            assert!(
+                ops.contains(&expected_op),
+                "budget_ledger.v1.schema.json missing op '{expected_op}'"
+            );
+        }
+    }
 }
