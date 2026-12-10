@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://thesmos.dev/schemas/v1/attestation_event.v1.schema.json",
+  "title": "attestation_event.v1",
+  "type": "object",
+  "required": [
+    "schema_version", "seq", "event_kind", "claim_id", "payload_digest_blake3",
+    "items_checked", "prev_hash_blake3", "merkle_root_blake3",
+    "timestamp_unix", "event_hash_blake3"
+  ],
+  "properties": {
+    "schema_version": { "const": "attestation_event.v1" },
+    "event_kind": { "enum": ["policy_decision", "tool_exec", "commit_boundary", "budget_settlement", "trust_demotion", "atif_seal"] }
+  }
+}

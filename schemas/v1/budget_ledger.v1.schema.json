@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://thesmos.dev/schemas/v1/budget_ledger.v1.schema.json",
+  "title": "budget_ledger.v1",
+  "type": "object",
+  "required": [
+    "schema_version", "seq", "pool_id", "lease_id", "lease_epoch",
+    "op", "amount_microusd", "calls", "tokens",
+    "prev_hash_blake3", "entry_hash_blake3", "timestamp_unix"
+  ],
+  "properties": {
+    "schema_version": { "const": "budget_ledger.v1" },
+    "op": { "enum": ["init_pool", "reserve", "settle", "release", "demote_trust", "human_promote_trust"] }
+  }
+}

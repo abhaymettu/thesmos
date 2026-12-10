@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://thesmos.dev/schemas/v1/trajectory_atif.v1.schema.json",
+  "title": "trajectory_atif.v1",
+  "type": "object",
+  "required": [
+    "schema_version", "atif_version", "trajectory_id", "prompt_template_blake3",
+    "writer_records", "max_sensitivity", "outcome_grounded_durable",
+    "logbook_index_bytes", "steps", "final_cow_root_blake3", "trajectory_digest_blake3"
+  ],
+  "properties": {
+    "schema_version": { "const": "trajectory_atif.v1" },
+    "atif_version": { "const": "ATIF-v1.7" },
+    "logbook_index_bytes": { "type": "integer", "minimum": 0, "maximum": 2048 }
+  }
+}

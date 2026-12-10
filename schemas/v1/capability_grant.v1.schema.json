@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://thesmos.dev/schemas/v1/capability_grant.v1.schema.json",
+  "title": "capability_grant.v1",
+  "type": "object",
+  "required": [
+    "schema_version", "grant_id", "issuer", "subject",
+    "allowed_actions", "allowed_path_prefixes",
+    "max_sensitivity", "max_trust_tier",
+    "outward_allowed", "money_allowed", "max_uses", "expires_at_unix"
+  ],
+  "properties": {
+    "schema_version": { "const": "capability_grant.v1" },
+    "grant_id": { "type": "string", "minLength": 1 },
+    "parent_grant_id": { "type": ["string", "null"] },
+    "issuer": { "type": "string" },
+    "subject": { "type": "string", "minLength": 1 },
+    "allowed_actions": { "type": "array", "items": { "type": "string" } },
+    "allowed_path_prefixes": { "type": "array", "items": { "type": "string" } },
+    "max_sensitivity": { "enum": ["zone_a", "zone_b", "zone_c"] },
+    "max_trust_tier": { "enum": ["L0_SHADOW", "L1_STAGE_GATED", "L2_FINAL_GATE", "L3_BOUNDED_AUTO"] },
+    "outward_allowed": { "type": "boolean" },
+    "money_allowed": { "type": "boolean" },
+    "max_uses": { "type": "integer", "minimum": 0 },
+    "expires_at_unix": { "type": "integer", "minimum": 0 },
+    "signature_hex": { "type": ["string", "null"] }
+  }
+}

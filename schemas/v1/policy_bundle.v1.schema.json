@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://thesmos.dev/schemas/v1/policy_bundle.v1.schema.json",
+  "title": "policy_bundle.v1",
+  "type": "object",
+  "required": ["schema_version", "bundle_id", "default_effect", "rules"],
+  "properties": {
+    "schema_version": { "const": "policy_bundle.v1" },
+    "bundle_id": { "type": "string", "minLength": 1 },
+    "default_effect": { "enum": ["permit", "forbid"] },
+    "rules": { "type": "array", "items": { "type": "object" } },
+    "hooks": { "type": "array", "items": { "type": "object" } },
+    "p0_null_violation_rate": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1 },
+    "alpha": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1 }
+  }
+}

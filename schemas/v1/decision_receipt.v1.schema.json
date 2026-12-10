@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://thesmos.dev/schemas/v1/decision_receipt.v1.schema.json",
+  "title": "decision_receipt.v1",
+  "type": "object",
+  "required": [
+    "schema_version", "receipt_id", "bundle_digest_blake3", "action_digest_blake3",
+    "decision", "matched_rule_ids", "reason", "trust_tier", "sensitivity",
+    "eval_duration_us", "items_checked", "timestamp_unix", "receipt_digest_blake3"
+  ],
+  "properties": {
+    "schema_version": { "const": "decision_receipt.v1" },
+    "decision": { "enum": ["allow", "escalate", "deny", "abort"] }
+  }
+}
