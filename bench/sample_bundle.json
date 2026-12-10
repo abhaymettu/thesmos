@@ -1,0 +1,38 @@
+{
+  "alpha": 0.01,
+  "bundle_id": "bench-slice1b-v1",
+  "default_effect": "forbid",
+  "hooks": [],
+  "p0_null_violation_rate": 0.01,
+  "rules": [
+    {
+      "action_pattern": "fs.read",
+      "effect": "permit",
+      "event": "PreToolUse",
+      "id": "allow-workspace-read",
+      "invariant_ids": ["S1", "S3"],
+      "max_sensitivity": "zone_b",
+      "min_trust_tier": "L0_SHADOW",
+      "principal_pattern": "agent:*",
+      "require_grant": false,
+      "resource_pattern": "/workspace/*",
+      "runtimes": ["antigravity", "claude", "codex", "mcp"],
+      "summary": "Allow workspace reads in Zone A/B"
+    },
+    {
+      "action_pattern": "*",
+      "effect": "forbid",
+      "event": "*",
+      "id": "forbid-workspace-secrets",
+      "invariant_ids": ["S3"],
+      "max_sensitivity": "zone_c",
+      "min_trust_tier": "L0_SHADOW",
+      "principal_pattern": "*",
+      "require_grant": false,
+      "resource_pattern": "/workspace/secrets/*",
+      "runtimes": ["antigravity", "claude", "codex", "mcp"],
+      "summary": "Always forbid secret paths"
+    }
+  ],
+  "schema_version": "policy_bundle.v1"
+}

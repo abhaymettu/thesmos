@@ -1,0 +1,10 @@
+{
+  "request_id": "bench-req-1",
+  "event": "PreToolUse",
+  "principal": "agent:builder",
+  "action": "fs.read",
+  "resource": "/workspace/crates/thesmos-policy/src/lib.rs",
+  "trust_tier": "L1_STAGE_GATED",
+  "sensitivity": "zone_a",
+  "now_unix": 1765324800
+}

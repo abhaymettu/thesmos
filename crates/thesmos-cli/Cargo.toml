@@ -1,0 +1,20 @@
+[package]
+name = "thesmos-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "thesmos"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json.workspace = true
+thesmos-attest.workspace = true
+thesmos-contracts.workspace = true
+thesmos-mediator.workspace = true
+thesmos-policy.workspace = true

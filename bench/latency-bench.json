@@ -1,0 +1,39 @@
+{
+  "schema_version": "thesmos.cold_start_bench.v1",
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "spawn_method": "os.posix_spawn(/bin/sh -c)",
+  "binary_path": "target/release/thesmos",
+  "binary_size_bytes": 504528,
+  "binary_size_mib": 0.481,
+  "gate_binary_le_2mib": true,
+  "benchmarks": {
+    "policy_check": {
+      "command": "exec target/release/thesmos policy check --bundle bench/sample_bundle.json --action @bench/sample_action.json",
+      "trials": 200,
+      "warmup": 10,
+      "peak_rss_mib": 2.047,
+      "min_ms": 3.616,
+      "mean_ms": 4.35,
+      "p50_ms": 4.343,
+      "p95_ms": 4.738,
+      "p99_ms": 4.917,
+      "max_ms": 5.358,
+      "gate_p99_le_5ms": true
+    },
+    "policy_describe": {
+      "command": "exec target/release/thesmos policy describe --bundle bench/sample_bundle.json --json",
+      "trials": 200,
+      "warmup": 10,
+      "peak_rss_mib": 2.047,
+      "min_ms": 3.54,
+      "mean_ms": 4.024,
+      "p50_ms": 3.956,
+      "p95_ms": 4.5,
+      "p99_ms": 4.948,
+      "max_ms": 5.94,
+      "gate_p99_le_5ms": true
+    }
+  },
+  "gate_passed": true
+}
