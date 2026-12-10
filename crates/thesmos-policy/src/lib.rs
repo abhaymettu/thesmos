@@ -16,6 +16,8 @@ pub use path::{CanonicalPosixPath, MAX_PATH_BYTES, glob_match_bytes};
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
     use proptest::prelude::*;
     use thesmos_contracts::{
         CapabilityGrantV1, DecisionOutcome, HookDeclarationV1, PolicyBundleV1, PolicyRuleV1,
@@ -24,6 +26,22 @@ mod tests {
     };
 
     use super::*;
+
+    // Isolates microsecond timing tests from concurrent CPU-heavy proptest/storm tests
+    // inside the same test binary without weakening any latency ceiling.
+    static TIMING_ISOLATION_LOCK: RwLock<()> = RwLock::new(());
+
+    fn shared_test_guard() -> RwLockReadGuard<'static, ()> {
+        TIMING_ISOLATION_LOCK
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn exclusive_timing_guard() -> RwLockWriteGuard<'static, ()> {
+        TIMING_ISOLATION_LOCK
+            .write()
+            .unwrap_or_else(|err| err.into_inner())
+    }
 
     fn standard_bundle() -> PolicyBundleV1 {
         PolicyBundleV1 {
@@ -83,6 +101,7 @@ mod tests {
 
     #[test]
     fn deny_by_default_and_deny_overrides_allow() {
+        let _guard = shared_test_guard();
         use ed25519_dalek::{Signer, SigningKey};
         use thesmos_contracts::bytes_to_hex;
 
@@ -196,6 +215,7 @@ mod tests {
 
     #[test]
     fn adversarial_path_traversal_null_bytes_and_symlink_escapes_rejected() {
+        let _guard = shared_test_guard();
         let ir = PolicyIr::compile(standard_bundle()).expect("compile");
         let bad_paths = [
             "/workspace/../etc/passwd",
@@ -243,6 +263,7 @@ mod tests {
 
     #[test]
     fn j1_monotonic_fold_and_static_slot_conflicts() {
+        let _guard = shared_test_guard();
         let mut bundle = standard_bundle();
         bundle.hooks = vec![
             HookDeclarationV1 {
@@ -281,6 +302,7 @@ mod tests {
 
     #[test]
     fn policy_describe_is_deterministic_and_matches_o62_contract() {
+        let _guard = shared_test_guard();
         let ir = PolicyIr::compile(standard_bundle()).expect("compile");
         let desc1 = ir.describe();
         let desc2 = ir.describe();
@@ -299,6 +321,7 @@ mod tests {
 
     #[test]
     fn policy_ir_evaluation_stays_under_50us_mean() {
+        let _guard = exclusive_timing_guard();
         let ir = PolicyIr::compile(standard_bundle()).expect("compile");
         let req = ActionRequest {
             request_id: "perf-1".to_string(),
@@ -335,6 +358,7 @@ mod tests {
 
     #[test]
     fn o94_six_rank_authority_prevents_recency_overwrite() {
+        let _guard = shared_test_guard();
         let verified = AuthorityRecord {
             entity_key: "gate-threshold".to_string(),
             rank: SourceAuthorityRank::VerifiedLiveReceipt,
@@ -356,6 +380,7 @@ mod tests {
 
     #[test]
     fn red_s3_unsigned_and_untrusted_grants_are_denied() {
+        let _guard = shared_test_guard();
         use ed25519_dalek::{Signer, SigningKey};
         use thesmos_contracts::bytes_to_hex;
 
@@ -542,6 +567,7 @@ mod tests {
 
     #[test]
     fn m1_path_length_cap_and_linear_time_glob_stress() {
+        let _guard = exclusive_timing_guard();
         let too_long = format!("/{}", "a".repeat(MAX_PATH_BYTES));
         assert!(matches!(
             CanonicalPosixPath::parse_raw(too_long.as_bytes()),
@@ -577,6 +603,7 @@ mod tests {
 
     #[test]
     fn m6_hook_modified_decision_updates_receipt_reason() {
+        let _guard = shared_test_guard();
         let ir = PolicyIr::compile(standard_bundle()).expect("compile");
         let req = ActionRequest {
             request_id: "m6-1".to_string(),
@@ -605,6 +632,7 @@ mod tests {
 
     #[test]
     fn u1_u2_u3_u5_grant_digest_expiry_default_effect_and_fold_commutativity() {
+        let _guard = shared_test_guard();
         // U3: default_effect = Permit must fail closed
         let mut bad_bundle = standard_bundle();
         bad_bundle.default_effect = RuleEffect::Permit;
@@ -737,6 +765,7 @@ mod tests {
 
     #[test]
     fn devin_b1_b4_forged_nonzero_now_unix_denied_and_concurrent_single_use_grant_atomic() {
+        let _guard = shared_test_guard();
         use std::sync::{Arc, Barrier};
         use std::thread;
 
@@ -885,6 +914,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn devin_r2_n1_grant_store_lock_symlink_flip_and_symlink_state_rejected() {
+        let _guard = shared_test_guard();
         use ed25519_dalek::{Signer, SigningKey};
         use std::os::unix::fs::symlink;
         use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1035,6 +1065,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn devin_r3_1_and_r3_4_grant_store_pinned_root_and_hardlink_rejected() {
+        let _guard = shared_test_guard();
         use ed25519_dalek::{Signer, SigningKey};
         use std::os::unix::fs::PermissionsExt;
         use thesmos_contracts::{SCHEMA_CAPABILITY_GRANT_V1, bytes_to_hex};
@@ -1105,6 +1136,7 @@ mod tests {
     proptest! {
         #[test]
         fn prop_canonical_path_never_contains_traversal_or_nul(s in ".*") {
+            let _guard = shared_test_guard();
             if let Ok(canon) = CanonicalPosixPath::parse_raw(s.as_bytes()) {
                 let b = canon.as_bytes();
                 prop_assert_eq!(b[0], b'/');
@@ -1121,6 +1153,7 @@ mod tests {
             base_idx in 0u8..4u8,
             mod_idx in 0u8..4u8,
         ) {
+            let _guard = shared_test_guard();
             let map_d = |i: u8| match i {
                 0 => DecisionOutcome::Allow,
                 1 => DecisionOutcome::Escalate,

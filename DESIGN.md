@@ -1,4 +1,4 @@
-# `thesmos` Kernel Architecture & Design Specification (Slice 1C)
+# `thesmos` Kernel Architecture & Design Specification
 
 ## 1. Security & Crate Topology
 

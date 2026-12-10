@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 528" width="860" height="528" role="img" aria-labelledby="title desc">
+  <title id="title">thesmos kernel execution pipeline</title>
+  <desc id="desc">Untrusted Agent Process crosses the AF_UNIX SO_PEERCRED trust boundary into thesmos SessionMediator, then traverses PolicyIR with Ed25519 grants, Hash-Chained Budget WAL, Landlock and Seccomp-BPF Sandbox, and RFC 9162 BLAKE3 Merkle Witness Ledger.</desc>
+  <defs>
+    <marker id="arrow-light" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#475569"/>
+    </marker>
+    <style>
+      .font-sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .font-mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+  <rect width="860" height="528" fill="#ffffff"/>
+
+  <!-- Untrusted Peer -->
+  <g data-box="untrusted">
+    <rect data-node="untrusted" x="30" y="14" width="800" height="58" rx="9" fill="#fff7f3" stroke="#b83e00" stroke-width="1.6" stroke-dasharray="6 4"/>
+    <rect x="48" y="29" width="32" height="28" rx="6" fill="#b83e00"/>
+    <polygon points="64.0,38.0 69.5,48.0 58.5,48.0" fill="#ffffff"/>
+    <text x="94" y="39" class="font-sans" font-size="14.5" font-weight="650" fill="#111827">Untrusted Agent Process</text>
+    <text x="94" y="57" class="font-sans" font-size="12" fill="#374151">Confined peer process with zero write access to the mediator 0700 StateRoot</text>
+    <rect x="684" y="31" width="130" height="24" rx="5" fill="#fdebe2"/>
+    <text x="749.0" y="47" text-anchor="middle" class="font-mono" font-size="11" font-weight="600" fill="#7c2d12">untrusted peer</text>
+  </g>
+
+  <!-- Trust Boundary -->
+  <line x1="16" y1="91" x2="844" y2="91" stroke="#94a3b8" stroke-width="1.2" stroke-dasharray="4 4"/>
+  <rect x="267" y="80" width="326" height="22" rx="11" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="430" y="95" text-anchor="middle" class="font-sans" font-size="11.5" font-weight="600" fill="#374151">Trust boundary: AF_UNIX + SO_PEERCRED auth</text>
+
+  <!-- Trusted Kernel Container -->
+  <rect x="16" y="110" width="828" height="406" rx="12" fill="#f6f8fa" stroke="#c8d1da" stroke-width="1.4"/>
+  <line x1="64.0" y1="72" x2="64.0" y2="124" stroke="#475569" stroke-width="1.8" marker-end="url(#arrow-light)"/>
+
+  <!-- Mediator Gate -->
+  <g data-box="mediator">
+    <rect data-node="mediator" x="30" y="126" width="800" height="58" rx="8" fill="#eef6fc" stroke="#005a8d" stroke-width="1.6"/>
+    <path d="M 38,126 L 37,126 L 37,184 L 38,184 A 8,8 0 0 1 30,176 L 30,134 A 8,8 0 0 1 38,126 Z" fill="#005a8d"/>
+    <rect x="48" y="141" width="32" height="28" rx="6" fill="#005a8d"/>
+    <polygon points="64.0,149.5 69.5,155 64.0,160.5 58.5,155" fill="#ffffff"/>
+    <text x="94" y="151" class="font-sans" font-size="14.5" font-weight="650" fill="#111827">AF_UNIX SessionMediator (SO_PEERCRED)</text>
+    <text x="94" y="169" class="font-sans" font-size="12" fill="#374151">Verifies peer UID/PID and mediates stages 1 to 4 over a pinned 0700 StateRoot</text>
+    <rect x="684" y="143" width="130" height="24" rx="5" fill="#dceefb"/>
+    <text x="749.0" y="159" text-anchor="middle" class="font-mono" font-size="11" font-weight="600" fill="#003f66">thesmos-mediator</text>
+  </g>
+  <line x1="64.0" y1="184" x2="64.0" y2="200" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow-light)"/>
+  <g data-box="s1">
+    <rect data-node="s1" x="30" y="202" width="800" height="60" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1.2"/>
+    <path d="M 38,202 L 37,202 L 37,262 L 38,262 A 8,8 0 0 1 30,254 L 30,210 A 8,8 0 0 1 38,202 Z" fill="#005a8d"/>
+    <rect x="48" y="218" width="32" height="28" rx="6" fill="#005a8d"/>
+    <circle cx="58" cy="232" r="4.5" fill="#ffffff"/>
+    <text x="72" y="236.5" text-anchor="middle" class="font-mono" font-size="12" font-weight="700" fill="#ffffff">1</text>
+    <text x="94" y="228" class="font-sans" font-size="14" font-weight="650" fill="#111827">(1) PolicyIR + Ed25519 Single-Use Grants</text>
+    <text x="94" y="247" class="font-sans" font-size="12" fill="#374151">Fail-closed forbid default, linear POSIX globs, monotonic J1 hook folding</text>
+    <rect x="684" y="220" width="130" height="24" rx="5" fill="#e7f2fa"/>
+    <text x="749.0" y="236" text-anchor="middle" class="font-mono" font-size="11" font-weight="600" fill="#00446b">thesmos-policy</text>
+  </g>
+  <line x1="64.0" y1="262" x2="64.0" y2="276" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow-light)"/>
+  <g data-box="s2">
+    <rect data-node="s2" x="30" y="278" width="800" height="60" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1.2"/>
+    <path d="M 38,278 L 37,278 L 37,338 L 38,338 A 8,8 0 0 1 30,330 L 30,286 A 8,8 0 0 1 38,278 Z" fill="#d98a00"/>
+    <rect x="48" y="294" width="32" height="28" rx="6" fill="#8a4f00"/>
+    <rect x="53.8" y="303.8" width="8.4" height="8.4" rx="1.2" fill="#ffffff"/>
+    <text x="72" y="312.5" text-anchor="middle" class="font-mono" font-size="12" font-weight="700" fill="#ffffff">2</text>
+    <text x="94" y="304" class="font-sans" font-size="14" font-weight="650" fill="#111827">(2) Hash-Chained Budget WAL (256-bit wal_id)</text>
+    <text x="94" y="323" class="font-sans" font-size="12" fill="#374151">Two-phase fsync caps (micro-USD, calls, tokens), Ed25519 proofs, Ville demotion</text>
+    <rect x="684" y="296" width="130" height="24" rx="5" fill="#fef4e4"/>
+    <text x="749.0" y="312" text-anchor="middle" class="font-mono" font-size="11" font-weight="600" fill="#6b3d00">thesmos-budget</text>
+  </g>
+  <line x1="64.0" y1="338" x2="64.0" y2="352" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow-light)"/>
+  <g data-box="s3">
+    <rect data-node="s3" x="30" y="354" width="800" height="60" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1.2"/>
+    <path d="M 38,354 L 37,354 L 37,414 L 38,414 A 8,8 0 0 1 30,406 L 30,362 A 8,8 0 0 1 38,354 Z" fill="#007c59"/>
+    <rect x="48" y="370" width="32" height="28" rx="6" fill="#00664a"/>
+    <polygon points="62.5,381.4 62.5,386.6 58.0,389.2 53.5,386.6 53.5,381.4 58.0,378.8" fill="#ffffff"/>
+    <text x="72" y="388.5" text-anchor="middle" class="font-mono" font-size="12" font-weight="700" fill="#ffffff">3</text>
+    <text x="94" y="380" class="font-sans" font-size="14" font-weight="650" fill="#111827">(3) Landlock ABI v4 + Seccomp-BPF + openat2/SCM_RIGHTS Sandbox</text>
+    <text x="94" y="399" class="font-sans" font-size="12" fill="#374151">Unprivileged FS/TCP rules, static syscall filter, capability-FD brokering</text>
+    <rect x="684" y="372" width="130" height="24" rx="5" fill="#e6f5ef"/>
+    <text x="749.0" y="388" text-anchor="middle" class="font-mono" font-size="11" font-weight="600" fill="#004d38">thesmos-sandbox</text>
+  </g>
+  <line x1="64.0" y1="414" x2="64.0" y2="428" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow-light)"/>
+  <g data-box="s4">
+    <rect data-node="s4" x="30" y="430" width="800" height="60" rx="8" fill="#ffffff" stroke="#d0d7de" stroke-width="1.2"/>
+    <path d="M 38,430 L 37,430 L 37,490 L 38,490 A 8,8 0 0 1 30,482 L 30,438 A 8,8 0 0 1 38,430 Z" fill="#cc79a7"/>
+    <rect x="48" y="446" width="32" height="28" rx="6" fill="#78305b"/>
+    <polygon points="58.0,454.4 59.5,458.0 63.3,458.3 60.4,460.8 61.3,464.5 58.0,462.5 54.7,464.5 55.6,460.8 52.7,458.3 56.5,458.0" fill="#ffffff"/>
+    <text x="72" y="464.5" text-anchor="middle" class="font-mono" font-size="12" font-weight="700" fill="#ffffff">4</text>
+    <text x="94" y="456" class="font-sans" font-size="14" font-weight="650" fill="#111827">(4) RFC 9162 BLAKE3 Merkle + 2-of-2 Witness Ledger</text>
+    <text x="94" y="475" class="font-sans" font-size="12" fill="#374151">Pinned 2-of-2 Ed25519 witness cosigning, non-vacuous ATIF-v1.7 replay</text>
+    <rect x="684" y="448" width="130" height="24" rx="5" fill="#f7ebf2"/>
+    <text x="749.0" y="464" text-anchor="middle" class="font-mono" font-size="11" font-weight="600" fill="#5c2245">thesmos-attest</text>
+  </g>
+
+  <!-- Footer Invariant Strip -->
+  <text x="430" y="505" text-anchor="middle" class="font-sans" font-size="11.5" font-weight="500" fill="#4b5563">Fail-closed at every stage: 5 crates forbid(unsafe_code), 2 audited syscall boundaries (thesmos-sandbox, fs_guard)</text>
+</svg>

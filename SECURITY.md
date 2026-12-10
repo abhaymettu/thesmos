@@ -17,4 +17,4 @@
 - **Honest OS-Capability Profile:** `thesmos capabilities --json` runs live kernel probes (Landlock ABI, seccomp-BPF, `openat2`, `SCM_RIGHTS`, `SO_PEERCRED`) and explicitly reports reduced parity whenever kernel-enforced dynamic mediation is unavailable on the host OS.
 
 ## Reporting a Vulnerability
-Do not open a public issue for a security vulnerability. Contact the repository maintainers privately with a minimal reproduction, target commit SHA, and kernel/OS details.
+Do not open a public issue for a security vulnerability. Submit a private report via GitHub Private Vulnerability Reporting at <https://github.com/abhaymettu/thesmos/security/advisories/new> with a minimal reproduction, target commit SHA, and kernel/OS details.
