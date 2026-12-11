@@ -1,0 +1,39 @@
+{
+  "kind": "project",
+  "title": "Thesmos",
+  "gist": "When an unattended agent runs shell commands on your machine, what stops a prompt-injected or buggy child process from reading outside its workspace, racing a symlink, or blowing past a spend cap? Thesmos is a small Linux Rust binary that enforces filesystem and network confinement, policy rules, budget caps, and signed audit logs at the kernel boundary.",
+  "summary": "Unprivileged Linux kernel confinement, deny-by-default policy, two-phase budget WAL, and BLAKE3 Merkle attestation for autonomous agents in one Rust binary.",
+  "repo": "https://github.com/abhaymettu/thesmos",
+  "hero_image": {
+    "light": "docs/architecture-light.svg",
+    "alt": "Architecture diagram of thesmos: an untrusted agent process crosses an AF_UNIX SO_PEERCRED trust boundary into the SessionMediator, then passes through PolicyIR with Ed25519 grants, a hash-chained budget WAL, a Landlock ABI v4 and seccomp-BPF sandbox with openat2 and SCM_RIGHTS, and an RFC 9162 BLAKE3 Merkle witness ledger."
+  },
+  "headline_numbers": [
+    {
+      "label": "red-team escape vectors blocked (12/12 unblocked controls escaped)",
+      "value": "0/12",
+      "command": "cargo test -p thesmos-mediator --test redteam_escape -- --nocapture"
+    },
+    {
+      "label": "warm AF_UNIX mediator p99 latency (5-run median, N = 200)",
+      "value": "0.146 ms",
+      "command": "cargo run --release -p thesmos-mediator --example warm_ipc_bench"
+    },
+    {
+      "label": "stripped release binary size on Linux x86_64",
+      "value": "1.15 MiB",
+      "command": "cargo build --release --bin thesmos && stat -c '%s %n' target/release/thesmos"
+    },
+    {
+      "label": "workspace tests passing",
+      "value": "89/89",
+      "command": "cargo test --workspace"
+    }
+  ],
+  "site": {
+    "eyebrow": "Linux sandbox · Landlock + seccomp · MIT / Apache-2.0",
+    "blurb": "What stops an unattended agent process from reading outside its workspace, racing symlinks, or overrunning a spend cap? Thesmos puts Landlock ABI v4, seccomp-BPF, a two-phase budget WAL, and Merkle attestation into a 1.15 MiB Linux Rust binary, stopping 12/12 red-team vectors at 0.146 ms warm IPC p99. Full enforcement is Linux-only.",
+    "field": "agentic",
+    "group": "engineering"
+  }
+}
