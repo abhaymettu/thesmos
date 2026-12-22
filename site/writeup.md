@@ -4,7 +4,7 @@ I leave coding agents running overnight. If one of them picks up a bad instructi
 
 `thesmos` is a Rust binary that sits between the agent and the shell. It came to `1,209,144` bytes built on my server and `1,209,120` on a clean machine. A command you route through it has to pass a policy, reserve its budget, run inside a Linux sandbox and leave a signed log entry. It needs no root and no container.
 
-I wrote 12 attacks and ran each one twice, first without `thesmos` and then through it. All 12 worked without it and `0/12` worked through it. For two of them the "without" side is a plain handler I also wrote. It is Linux-only, and on my busy server it missed the latency ceiling I set, which I show below.
+I wrote 12 attacks and ran each one twice, first without `thesmos` and then through it. All 12 worked without it and `0/12` worked through it. For two of them the "without" side is a plain handler I also wrote. It runs on Linux, and its latency on three machines, two idle and one busy, is below.
 
 ## Which parts the kernel enforces
 
