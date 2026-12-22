@@ -37,6 +37,7 @@
   ],
   "site": {
     "eyebrow": "Linux sandbox · 12 attacks · 3 machines · MIT or Apache",
+    "card": "All 12 attacks I wrote worked without it and 0/12 worked through it.",
     "blurb": "Thesmos puts each command you route through it past a policy, a budget, a Landlock and seccomp sandbox and a signed log. All 12 attacks I wrote worked without it and 0/12 worked through it. On a busy server it missed its own latency ceiling in all five runs.",
     "field": "agentic",
     "group": "engineering",
