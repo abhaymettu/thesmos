@@ -1,6 +1,6 @@
 <div align="center">
   <h1>thesmos</h1>
-  <p>Unprivileged Linux OS-confinement, deny-by-default policy, WAL budget supervision, and Merkle attestation kernel for autonomous agents.</p>
+  <p>A Linux command gate for agents: kernel-enforced sandboxing, user-space policy and budgets, and signed logs. It covers the commands you route through it.</p>
   <p>
     <a href="https://github.com/abhaymettu/thesmos/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/abhaymettu/thesmos/actions/workflows/ci.yml/badge.svg"></a>
     <a href="LICENSE-MIT"><img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-0072B2"></a>
@@ -10,7 +10,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/architecture-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/architecture-light.svg">
-    <img alt="thesmos kernel architecture" src="docs/architecture-light.svg" width="820">
+    <img alt="thesmos architecture" src="docs/architecture-light.svg" width="820">
   </picture>
 </div>
 
@@ -70,10 +70,10 @@ Measured on Linux `6.8.0-155-generic` (`x86_64`, Rust `1.99.1`, unprivileged UID
 
 | Verification Gate | Measured | Target |
 |---|---|---|
-| Stripped release binary (`thesmos`) | `1,209,144 B` (`1.15 MiB`) | `<= 2.0 MiB` |
+| Stripped release binary (`thesmos`) | `1,209,144 B` (`1.15 MiB`) on this host, `1,209,120 B` built on a clean 4 vCPU machine | `<= 2.0 MiB` |
 | Workspace tests (`cargo test --workspace`) | `89 passed, 0 failed, 0 ignored` | `0 failed, 0 ignored` |
 | Strict clippy (`--all-targets -D warnings`) | `rc 0` (`0 warnings`) | `0 warnings` |
-| Warm `AF_UNIX` IPC p99 (`N = 200` per run) | idle 4 vCPU: `0.0325 ms` dedicated, `0.124 ms` shared (10-run medians); busy 8 vCPU: `2.733 ms` (5 runs, all over target) | `<= 0.45 ms`, idle host ([every run](bench/latency-hosts-20261222.json)) |
+| Warm `AF_UNIX` IPC p99 (`N = 200` per run) | median of each run's p99. Idle 4 vCPU: `0.0325 ms` dedicated, `0.124 ms` shared (10 runs each); busy 8 vCPU host with 3 CPUs available to the job: `2.733 ms` (5 runs, all over target) | `<= 0.45 ms`, idle host ([every run](bench/latency-hosts-20261222.json)) |
 | 12-vector red-team suite (`redteam_escape.rs`) | `0/12 escapes (12/12 controls)` | `0/12 escapes` |
 
 | Attack Vector | Enforced Kernel Behavior |

@@ -2,9 +2,9 @@
 
 I leave coding agents running overnight. If one of them picks up a bad instruction from a web page, it can read any file my account can read, start processes that outlive it, and spend until something stops it. A line in the prompt asking it not to is a request.
 
-`thesmos` is a Rust binary of `1,209,144` bytes that sits between the agent and the shell. A command has to pass a policy, reserve its budget, run inside a Linux sandbox and leave a signed log entry. It needs no root and no container.
+`thesmos` is a Rust binary that sits between the agent and the shell. It came to `1,209,144` bytes built on my server and `1,209,120` on a clean machine. A command you route through it has to pass a policy, reserve its budget, run inside a Linux sandbox and leave a signed log entry. It needs no root and no container.
 
-I wrote 12 attacks and ran each one twice, first without `thesmos` and then through it. All 12 worked without it and `0/12` worked through it. It is Linux-only, and it adds real delay on a busy machine, which I show below.
+I wrote 12 attacks and ran each one twice, first without `thesmos` and then through it. All 12 worked without it and `0/12` worked through it. For two of them the "without" side is a plain handler I also wrote. It is Linux-only, and on my busy server it missed the latency ceiling I set, which I show below.
 
 ## Which parts the kernel enforces
 
@@ -34,17 +34,17 @@ A second set of tests goes after races: 40 processes using the same single-use p
 
 ## The same benchmark on three machines
 
-My first version of this page led with one latency number from one machine. I reran it on three, and the number depends mostly on how busy the machine is. This is the slowest 1% of round trips over the socket, 200 per run.
+My first version of this page led with one latency number from one machine. I reran it on three and got very different answers. Each run makes 200 round trips over the socket and reports its p99, the time that 99% of them finished within. The table takes the median of that number over the runs.
 
-| Machine | Runs | Median of p99 | Range of p99 |
+| Machine | Runs | Median run p99 | Range of run p99 |
 |---|---|---|---|
 | 4 dedicated vCPU, idle | 10 | `0.0325 ms` | `0.029` to `0.080 ms` |
 | 4 shared vCPU, idle | 10 | `0.124 ms` | `0.044` to `0.361 ms` |
-| 8 vCPU, load average 12.9 to 15.6 | 5 | `2.733 ms` | `1.340` to `6.768 ms` |
+| 8 vCPU, 3 available to the job, load average 12.9 to 15.6 | 5 | `2.733 ms` | `1.340` to `6.768 ms` |
 
-I had set a ceiling of `0.45 ms`. Both idle machines stayed under it. The busy one missed it in all five runs, and the benchmark exits with an error when that happens. The busy one is also the server my agents run on.
+I had set a ceiling of `0.45 ms`. Both idle machines stayed under it. The busy one missed it in all five runs, and the benchmark exits with an error when that happens. The busy one is also the server my agents run on. It differs from the others in load, in kernel and in how many CPUs the job could use, so this table can't say which of those caused the delay.
 
-Starting a fresh process for a policy check instead took a median of `0.52` to `0.65 ms` on the idle machines, and its p99 stayed under `2.7 ms`. Every run is in [latency-hosts-20261222.json](bench/latency-hosts-20261222.json).
+Starting a fresh process for a policy check instead took a median of `0.52` to `0.65 ms` over five runs on each idle machine, and its p99 stayed under `2.7 ms`. I have no fresh-process numbers for the busy one. Every run is in [latency-hosts-20261222.json](bench/latency-hosts-20261222.json).
 
 The `89/89` workspace tests and all 12 attacks gave the same result on the three machines, on Linux 6.8 and Linux 7.0.
 

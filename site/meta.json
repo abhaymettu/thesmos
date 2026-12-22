@@ -2,7 +2,7 @@
   "kind": "project",
   "title": "Thesmos",
   "gist": "I leave coding agents running overnight, and a line in the prompt does not stop one from reading my files or overspending. Thesmos is a small Linux program that checks each command against a policy and a budget, runs it in a sandbox and logs it.",
-  "summary": "Checks, budgets, sandboxes and logs each command an unattended agent runs on Linux, from one binary with no root.",
+  "summary": "Checks, budgets, sandboxes and logs each command you route through it from an unattended agent, on Linux, with no root.",
   "repo": "https://github.com/abhaymettu/thesmos",
   "hero_image": {
     "light": "docs/site-stages.svg",
@@ -15,17 +15,17 @@
       "command": "cargo test -p thesmos-mediator --test redteam_escape -- --nocapture"
     },
     {
-      "label": "median warm p99 on an idle dedicated 4 vCPU box, ten runs",
+      "label": "median run p99 on an idle dedicated 4 vCPU box, ten runs of 200 round trips",
       "value": "0.0325 ms",
       "command": "cargo run --release -p thesmos-mediator --example warm_ipc_bench"
     },
     {
-      "label": "the same on a busy 8 vCPU server, five runs, all over the 0.45 ms ceiling",
+      "label": "the same on a busy 8 vCPU server with 3 CPUs available to the job, five runs, all over the 0.45 ms ceiling",
       "value": "2.733 ms",
       "command": "python3 -c \"import json,statistics as s; [print(h['host'], s.median(r['p99_ms'] for r in h['warm_ipc_runs'])) for h in json.load(open('bench/latency-hosts-20261222.json'))['hosts']]\""
     },
     {
-      "label": "stripped release binary on Linux x86_64",
+      "label": "stripped release binary as built on my Linux 6.8 server",
       "value": "1,209,144 bytes",
       "command": "cargo build --release --bin thesmos && stat -c '%s %n' target/release/thesmos"
     },
@@ -37,7 +37,7 @@
   ],
   "site": {
     "eyebrow": "Linux sandbox · 12 attacks · 3 machines · MIT or Apache",
-    "blurb": "What stops an agent left running overnight from reading your files? Thesmos puts every command through a policy, a budget, a Landlock and seccomp sandbox and a signed log. All 12 of my attacks worked without it and 0/12 worked through it, though on a busy server it missed its own latency ceiling.",
+    "blurb": "Thesmos puts each command you route through it past a policy, a budget, a Landlock and seccomp sandbox and a signed log. All 12 attacks I wrote worked without it and 0/12 worked through it. On a busy server it missed its own latency ceiling in all five runs.",
     "field": "agentic",
     "group": "engineering",
     "home": "reports"
