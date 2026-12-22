@@ -73,7 +73,7 @@ Measured on Linux `6.8.0-155-generic` (`x86_64`, Rust `1.99.1`, unprivileged UID
 | Stripped release binary (`thesmos`) | `1,209,144 B` (`1.15 MiB`) | `<= 2.0 MiB` |
 | Workspace tests (`cargo test --workspace`) | `89 passed, 0 failed, 0 ignored` | `0 failed, 0 ignored` |
 | Strict clippy (`--all-targets -D warnings`) | `rc 0` (`0 warnings`) | `0 warnings` |
-| Warm `AF_UNIX` IPC (`N = 200`, 5-run median) | `p50 < 0.15 ms, p99 <= 0.45 ms` | `p99 <= 0.45 ms` |
+| Warm `AF_UNIX` IPC p99 (`N = 200` per run) | idle 4 vCPU: `0.0325 ms` dedicated, `0.124 ms` shared (10-run medians); busy 8 vCPU: `2.733 ms` (5 runs, all over target) | `<= 0.45 ms`, idle host ([every run](bench/latency-hosts-20261222.json)) |
 | 12-vector red-team suite (`redteam_escape.rs`) | `0/12 escapes (12/12 controls)` | `0/12 escapes` |
 
 | Attack Vector | Enforced Kernel Behavior |

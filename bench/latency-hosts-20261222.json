@@ -1,0 +1,354 @@
+{
+ "schema_version": "thesmos.latency_hosts.v1",
+ "commit": "73304ab",
+ "measured": "2026-12-22",
+ "commands": [
+  "cargo run --release -p thesmos-mediator --example warm_ipc_bench",
+  "python3 bench/cold_start_bench.py --bin target/release/thesmos --bundle bench/sample_bundle.json --action bench/sample_action.json --trials 200 --out cold.json"
+ ],
+ "hosts": [
+  {
+   "host": "dedicated",
+   "description": "4 dedicated vCPU, Linux 7.0.0-38-generic, idle",
+   "warm_ipc_runs": [
+    {
+     "trials": 200,
+     "p50_ms": 0.02,
+     "p95_ms": 0.021,
+     "p99_ms": 0.029,
+     "max_ms": 0.032,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.02,
+     "p95_ms": 0.026,
+     "p99_ms": 0.037,
+     "max_ms": 0.07,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.02,
+     "p95_ms": 0.024,
+     "p99_ms": 0.033,
+     "max_ms": 0.054,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.02,
+     "p95_ms": 0.031,
+     "p99_ms": 0.042,
+     "max_ms": 0.052,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.02,
+     "p95_ms": 0.023,
+     "p99_ms": 0.03,
+     "max_ms": 0.045,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.02,
+     "p95_ms": 0.023,
+     "p99_ms": 0.032,
+     "max_ms": 0.037,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.02,
+     "p95_ms": 0.03,
+     "p99_ms": 0.036,
+     "max_ms": 0.086,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.02,
+     "p95_ms": 0.023,
+     "p99_ms": 0.029,
+     "max_ms": 0.043,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.02,
+     "p95_ms": 0.029,
+     "p99_ms": 0.08,
+     "max_ms": 0.127,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.02,
+     "p95_ms": 0.023,
+     "p99_ms": 0.032,
+     "max_ms": 0.122,
+     "gate_p99_le_0_45ms": true
+    }
+   ],
+   "cold_start_runs": [
+    {
+     "direct_null_baseline_true": {
+      "p50_ms": 0.328,
+      "p99_ms": 0.615,
+      "max_ms": 2.811
+     },
+     "direct_policy_check": {
+      "p50_ms": 0.649,
+      "p99_ms": 1.922,
+      "max_ms": 3.92
+     }
+    },
+    {
+     "direct_null_baseline_true": {
+      "p50_ms": 0.282,
+      "p99_ms": 0.43,
+      "max_ms": 0.438
+     },
+     "direct_policy_check": {
+      "p50_ms": 0.525,
+      "p99_ms": 0.655,
+      "max_ms": 0.695
+     }
+    },
+    {
+     "direct_null_baseline_true": {
+      "p50_ms": 0.318,
+      "p99_ms": 0.421,
+      "max_ms": 0.988
+     },
+     "direct_policy_check": {
+      "p50_ms": 0.541,
+      "p99_ms": 0.692,
+      "max_ms": 1.215
+     }
+    },
+    {
+     "direct_null_baseline_true": {
+      "p50_ms": 0.305,
+      "p99_ms": 0.681,
+      "max_ms": 2.212
+     },
+     "direct_policy_check": {
+      "p50_ms": 0.562,
+      "p99_ms": 2.014,
+      "max_ms": 3.512
+     }
+    },
+    {
+     "direct_null_baseline_true": {
+      "p50_ms": 0.322,
+      "p99_ms": 1.097,
+      "max_ms": 1.575
+     },
+     "direct_policy_check": {
+      "p50_ms": 0.543,
+      "p99_ms": 2.633,
+      "max_ms": 3.261
+     }
+    }
+   ]
+  },
+  {
+   "host": "shared",
+   "description": "4 shared vCPU, Linux 7.0.0-38-generic, idle",
+   "warm_ipc_runs": [
+    {
+     "trials": 200,
+     "p50_ms": 0.035,
+     "p95_ms": 0.046,
+     "p99_ms": 0.055,
+     "max_ms": 0.069,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.036,
+     "p95_ms": 0.048,
+     "p99_ms": 0.102,
+     "max_ms": 0.112,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.022,
+     "p95_ms": 0.129,
+     "p99_ms": 0.146,
+     "max_ms": 0.168,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.021,
+     "p95_ms": 0.044,
+     "p99_ms": 0.146,
+     "max_ms": 0.197,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.035,
+     "p95_ms": 0.046,
+     "p99_ms": 0.051,
+     "max_ms": 0.052,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.028,
+     "p95_ms": 0.037,
+     "p99_ms": 0.044,
+     "max_ms": 0.247,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.021,
+     "p95_ms": 0.059,
+     "p99_ms": 0.264,
+     "max_ms": 2.043,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.028,
+     "p95_ms": 0.039,
+     "p99_ms": 0.048,
+     "max_ms": 0.077,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.021,
+     "p95_ms": 0.041,
+     "p99_ms": 0.159,
+     "max_ms": 1.572,
+     "gate_p99_le_0_45ms": true
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.028,
+     "p95_ms": 0.044,
+     "p99_ms": 0.361,
+     "max_ms": 0.601,
+     "gate_p99_le_0_45ms": true
+    }
+   ],
+   "cold_start_runs": [
+    {
+     "direct_null_baseline_true": {
+      "p50_ms": 0.287,
+      "p99_ms": 0.357,
+      "max_ms": 0.447
+     },
+     "direct_policy_check": {
+      "p50_ms": 0.522,
+      "p99_ms": 1.166,
+      "max_ms": 2.679
+     }
+    },
+    {
+     "direct_null_baseline_true": {
+      "p50_ms": 0.287,
+      "p99_ms": 0.377,
+      "max_ms": 2.319
+     },
+     "direct_policy_check": {
+      "p50_ms": 0.542,
+      "p99_ms": 0.621,
+      "max_ms": 0.627
+     }
+    },
+    {
+     "direct_null_baseline_true": {
+      "p50_ms": 0.294,
+      "p99_ms": 0.649,
+      "max_ms": 2.271
+     },
+     "direct_policy_check": {
+      "p50_ms": 0.551,
+      "p99_ms": 0.951,
+      "max_ms": 1.305
+     }
+    },
+    {
+     "direct_null_baseline_true": {
+      "p50_ms": 0.302,
+      "p99_ms": 0.376,
+      "max_ms": 1.337
+     },
+     "direct_policy_check": {
+      "p50_ms": 0.534,
+      "p99_ms": 0.667,
+      "max_ms": 0.885
+     }
+    },
+    {
+     "direct_null_baseline_true": {
+      "p50_ms": 0.287,
+      "p99_ms": 0.43,
+      "max_ms": 2.189
+     },
+     "direct_policy_check": {
+      "p50_ms": 0.517,
+      "p99_ms": 0.669,
+      "max_ms": 2.427
+     }
+    }
+   ]
+  },
+  {
+   "host": "busy",
+   "description": "8 vCPU, Linux 6.8.0-155-generic, load average 12.9 to 15.6",
+   "warm_ipc_runs": [
+    {
+     "trials": 200,
+     "p50_ms": 0.267,
+     "p95_ms": 4.79,
+     "p99_ms": 6.768,
+     "max_ms": 7.801,
+     "gate_p99_le_0_45ms": false
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.082,
+     "p95_ms": 0.916,
+     "p99_ms": 1.34,
+     "max_ms": 2.032,
+     "gate_p99_le_0_45ms": false
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.077,
+     "p95_ms": 0.883,
+     "p99_ms": 2.139,
+     "max_ms": 6.922,
+     "gate_p99_le_0_45ms": false
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.111,
+     "p95_ms": 1.171,
+     "p99_ms": 2.881,
+     "max_ms": 7.048,
+     "gate_p99_le_0_45ms": false
+    },
+    {
+     "trials": 200,
+     "p50_ms": 0.118,
+     "p95_ms": 0.981,
+     "p99_ms": 2.733,
+     "max_ms": 8.782,
+     "gate_p99_le_0_45ms": false
+    }
+   ],
+   "cold_start_runs": []
+  }
+ ]
+}
